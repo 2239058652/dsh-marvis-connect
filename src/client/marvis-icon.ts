@@ -1,0 +1,14 @@
+/**
+ * Marvis 官方应用图标（32×32 PNG，data URI）。
+ *
+ * 直接内联而不是引用远端地址：DSH 前端由本地 webServer 提供，跨域拉
+ * `static.marvis.qq.com` 会被浏览器拦；内联也没有额外的网络往返。
+ *
+ * 图是官方那匹戴红围巾的黑马。源图是白底位图，这里已经把白底反算成
+ * 透明通道，所以能贴在任意底色上。
+ *
+ * @module dsh-marvis-connect/client/marvis-icon
+ */
+
+export const MARVIS_ICON_DATA_URI =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAADg0lEQVR42u2WXWhbZRjHf2mzkTU7533fqBOhyPBqTp0iKjrYlbiBIt75deHFbvyGwap3TrwZyJww8YMhguiFE0QUBSu72PBCpu3WJmlrk7RpsyXN2nRd29QmOWnOMce9Qgz5Oq3tlQ/84eQ97/v8/895n4/A/7ZxCwBPAm8Cr201+WNAFnCAReCBrSS/HyhochevbwVpEHgGeLiK/hpyF3s3m/wVIKfJbKBSJ+DBzUyyb+rIGuHEZgnohNyFBRxq4uMY0LNeAXMdCnBRBt4H7tRndwOn9DvTK/ETwEw16f7wIKAZwl7Jb602lfk2kR4HngYiHXyVg14FfN7G6RFgj07Qh+reLdX9HtF7O7a7GpRYLdwv86je87ZOLnc9rzujay81SNCTgOhEwGdtov8F6NPPr1ar5G793KfF36z9LDY4m+3kOvJtBMQ1yWG9/2O97kb/QnUe/KhnwrUm57OtyN27OtNBVr8B9Fav4S3dFR1dcv/Y/hZnc60EnN9AqR3XPm5rUxnvthKwusF6n2rjwy3J25uR7/sPGk47fN0q+ue3QMAjDZkdDLOfwAeH6E4FbtTsZpBfaBq6Q/BgEeP8EsZQDmPgWwLhI2yb2E9XVuHzmhenq2X6IRCrWXOb1uNNBdgE+1YxBmYxJ6cRmSTiahKRzWCm0hjxMYLRLwnEjrF98ln8qQN0Xb0D34LEt+qHtVoBt+A7UOPaLc3ngPtadp4KO99bxBhOI66kMDNTiLkkYjaBvB5HLIwi8jFkPoJYTiAX3bVpzJnLiHQWcyKFkYhjJNKYo3nMcxWC3mb/OwQ+HUFcmULlEoj5CcT8OHIphrgWReSjiJUwohBBloaR1gCyPIwsXkCWB1Brl1BWGGVFUaUMN+UqiN1e+N3BYneBcw/+ymmE1Y9c+xVZ+u1vQlW4iLJ+R1qDyJKLCLJwEWlFUNYQ0goji1FkcZxQYYbQnI25y4uAydo7PEEw9zOi/Ak9zkl2OF+w0/kIo3yUHvsURuUMYu0swo28fOkGSq6AUZQVJ7Q6Syjqdfb/K4u/oieRRF0fQllnEfYPmM7L7CjU7+sGR+Bzeum29+C372WbvQ+/3UvXdxsScI6e4Qxydhy1EkGVBglVDhPIe/xfuGvdAsYJDqYRMwnU8hiyMIIqPsX2ZY+94MV1C/gJY3oUsRBDrYyhSklCK3vp/tOjgO87Jf8LTpFe0uGrLDMAAAAASUVORK5CYII='

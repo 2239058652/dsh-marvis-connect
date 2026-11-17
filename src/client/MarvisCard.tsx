@@ -122,8 +122,11 @@ function humanLeft(ms: number): string {
   return hours > 0 ? `${hours} 小时 ${minutes} 分` : `${minutes} 分`
 }
 
+/** 按中文习惯 4 位一组：`9,944,836` → `994,4836`（与输入框徽标一致）。 */
 function fmt(n: number): string {
-  return Number.isFinite(n) ? n.toLocaleString('en-US') : '0'
+  if (!Number.isFinite(n)) return '0'
+  const whole = String(Math.trunc(Math.abs(n)))
+  return `${n < 0 ? '-' : ''}${whole.replace(/\B(?=(\d{4})+(?!\d))/g, ',')}`
 }
 
 export function MarvisCard(): React.JSX.Element {
