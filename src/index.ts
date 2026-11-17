@@ -1,0 +1,280 @@
+/**
+ * 把腾讯 Marvis 的模型接进 DeepSeek Harness。
+ *
+ * ## 走的是哪条通道
+ *
+ * Marvis 只有一个域（`yybadaccess.3g.qq.com`），但有两套鉴权：
+ *
+ * | | 端点 | 鉴权 |
+ * |---|---|---|
+ * | 推理 | `/v1/chat/completions` | 4 个 `Ual-Access-*` 头 + `MarvisExt`（uskey 指纹）；**不要**签名 |
+ * | 业务 | `/v3/*`、`/marvis_client_login/*` | `md5(query + timestamp + accessKey + nonce)` |
+ *
+ * 两套**不能混**：把签名头加到模型网关上会从 403 风控变成 401 登录态过期。
+ *
+ * ## 为什么需要本地 shim
+ *
+ * 每个请求都要**现签一个 uskey**（上游只校验每请求唯一），还要按账号换
+ * `Ual-Access-*` 头、归一化请求体（工具 schema / 图片 / 首行身份句）——
+ * 这些没法用静态 `headers` 的 provider 路由表达，必须有个能逐请求介入的地方。
+ *
+ * ```
+ * dsh / pi-ai (openai-completions)
+ *    │  Authorization: Bearer <本进程随机密钥>
+ *    ▼
+ * shim (127.0.0.1:随机端口)
+ *    │  Ual-Access-Openid / Access-Token / Login-Type / Guid
+ *    │  + Ual-Access-MarvisExt（每次现签 uskey）
+ *    ▼
+ * https://yybadaccess.3g.qq.com/v1/chat/completions
+ * ```
+ *
+ * 上游本身就是标准 OpenAI 协议（SSE / `tool_calls` / `usage` 全一致），所以 shim **不转换**流。
+ *
+ * ## 不需要安装 Marvis 客户端
+ *
+ * uskey 由本地随机生成即可 —— 实测（[marvis2api](https://github.com/Zhengyuuuui/marvis2api)）
+ * 服务端**不校验 uskey 内容**，只要求每请求唯一。设备 guid 在没装客户端时
+ * 用「机器名 + 用户名」派生，同一台机器恒定。
+ *
+ * @module dsh-marvis-connect
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+import Schema from '@deepseek-ai/schemastery'
+import { MarvisAuthStore, dshHome } from './auth.ts'
+import { ObservedStore } from './observed.ts'
+import { registerMarvisRoutes } from './web.ts'
+import { createMarvisAdapter, MARVIS_PROVIDER, type MarvisAdapter } from './adapter.ts'
+import { createMarvisShim, type FirstLineMode } from './shim.ts'
+import { FALLBACK_FIRST_LINE } from './normalize.ts'
+import { refreshAccount, needsRefresh } from './refresh.ts'
+import type { MarvisAccount } from './protocol.ts'
+
+/** Stable Cordis plugin name (matched by cordis.patch.yml) */
+export const name = 'llm-marvis'
+
+/** The llm service is required before the provider can register. */
+export const inject = ['llm']
+
+const MARVIS_SETTINGS_NS = 'marvis' as SettingsNamespace
+
+/**
+ * 写配置时用的 entry id。
+ *
+ * `settings.update(ns, ...)` 的 `ns` 是 **cordis.patch.yml 里的 entry id**，
+ * 不是 settings namespace —— 传错会报 `No configurable plugin entry "<ns>"`。
+ */
+function resolveEntryId(ctx: Context): string {
+  const fiber = ctx.fiber as unknown as { entry?: { options?: { id?: string } } } | undefined
+  return fiber?.entry?.options?.id ?? 'llm-marvis'
+}
+
+/**
+ * 插件配置。
+ *
+ * 三个字段，全部写进 profile 的 `cordis.patch.yml`，重启后保持：
+ *   · `disabledModels` 从模型选择器里隐藏的模型 id
+ *   · `firstLineMode`  首行改写的档位
+ *   · `firstLineText`  自定义首行（留空 = 内置兜底句）
+ */
+export const Config = Schema.object({
+  disabledModels: Schema.array(Schema.string())
+    .description('从 DSH 模型选择器里隐藏的模型 id；在插件页切换')
+    .default([])
+    .volatile(),
+  firstLineMode: Schema.union(['off', 'blocked', 'always'])
+    .description('身份句改写档位：off=只走白名单，blocked=被拒绝时打散重试一次，always=每个请求都换首行')
+    .default('blocked')
+    .volatile(),
+  firstLineText: Schema.string()
+    .description('always 模式使用的首行；留空 = 内置兜底句')
+    .default('')
+    .volatile(),
+})
+
+/** 一个配置字段：要么是裸值，要么是 loader 提交写入的引用 */
+type Field<T> = T | { get(): T } | undefined
+
+export interface ConfigShape {
+  disabledModels?: Field<string[]>
+  firstLineMode?: Field<'off' | 'blocked' | 'always'>
+  firstLineText?: Field<string>
+}
+
+/**
+ * 读取配置字段。
+ *
+ * DSH 0.2.x 有两种形态：热重载前是裸值，之后可能变成带 `get()` 的引用。
+ * 两种都要认，否则开关在重启前生效、重启后失效。
+ */
+function readField<T>(value: Field<T>): T | undefined {
+  if (value === undefined) return undefined
+  const ref = value as { get?: unknown }
+  return typeof ref.get === 'function' ? (value as { get(): T }).get() : (value as T)
+}
+
+export function apply(ctx: Context, config: ConfigShape = {}): void {
+  // 初始化是异步的，而 apply() 同步返回。插件在这段时间里被注销时，
+  // 续体里的 ctx.effect / registerAdapter 会落到已销毁的 fiber 上。
+  let disposed = false
+  ctx.effect(() => () => {
+    disposed = true
+  })
+
+  const store = new MarvisAuthStore()
+  /** 实测结果：每个槽位实际跑什么模型（跨进程保留） */
+  const observed = new ObservedStore()
+  // 落盘失败要说出来：调用的是 ~/.dsh，权限/磁盘问题会让实测记录静默丢失
+  observed.onWriteError = (message) => {
+    ctx.logger.warn(`dsh-marvis-connect: 实测结果写盘失败（${observed.path}）：${message}`)
+  }
+
+  /** 当前首行改写配置 */
+  const firstLine = (): { mode: FirstLineMode; text: string } => {
+    const mode = readField(config.firstLineMode)
+    const text = readField(config.firstLineText)
+    return {
+      mode: mode === 'off' || mode === 'always' ? mode : 'blocked',
+      text: typeof text === 'string' && text.trim() !== '' ? text.trim() : FALLBACK_FIRST_LINE,
+    }
+  }
+
+  const disabledModels = (): readonly string[] => {
+    const value = readField(config.disabledModels)
+    if (!Array.isArray(value)) return []
+    return value.filter((id): id is string => typeof id === 'string' && id !== '')
+  }
+
+  /**
+   * 取当前登录态；必要时先续期。
+   *
+   * 续期失败不抛死整个请求：登录态还在就继续用，让上游自己判 401。
+   */
+  const credentials = async () => {
+    let account = await store.load()
+    if (account === undefined) return undefined
+    if (needsRefresh(account)) {
+      try {
+        const next = await refreshAccount(account)
+        const patched = await store.patch({
+          accessToken: next.accessToken,
+          refreshToken: next.refreshToken,
+          expiresAt: next.expiresAt,
+          ...(next.nickname === undefined ? {} : { nickname: next.nickname }),
+        })
+        if (patched !== undefined) account = patched
+      } catch (err) {
+        ctx.logger.warn('dsh-marvis-connect: 续期失败，继续用当前登录态', err)
+      }
+    }
+    return account
+  }
+
+  // 启动时先读一次登录态与实测缓存，避免第一个请求等磁盘
+  void Promise.all([store.load(), observed.load()]).catch(() => undefined)
+
+  void (async () => {
+    await observed.load().catch(() => undefined)
+
+    // adapter 在 shim 之后就绪；shim 的 onServedChange 要用它，所以先声明后赋值
+    let marvis: MarvisAdapter | undefined
+
+    const shim = createMarvisShim({
+      credentials,
+      firstLine,
+      observed,
+      // 实测到新的模型名时重建 provider 的模型列表：
+      // DSH 选择器里的名字跟着上游真实模型走，不再迷信静态表
+      onServedChange: () => marvis?.invalidate(),
+      logger: ctx.logger,
+    })
+
+    try {
+      await shim.ready
+    } catch (error) {
+      ctx.logger.error('dsh-marvis-connect: shim 启动失败，provider 未注册', error)
+      return
+    }
+    if (disposed) return
+
+    // ── 读写插件配置 ──────────────────────────────────────────────
+    let releaseAdapter: (() => void) | undefined
+    let reapply: (() => void) | undefined
+
+    const settings = {
+      blockedIds: (): readonly string[] => disabledModels(),
+      setBlocked: async (ids: string[]): Promise<void> => {
+        const service = ctx.get('settings') as
+          | { update?: (ns: string, values: Record<string, unknown>) => Promise<void> }
+          | undefined
+        if (service?.update === undefined) throw new Error('settings 服务不可用')
+        await service.update(resolveEntryId(ctx), { disabledModels: ids })
+        reapply?.()
+      },
+      firstLine,
+      setFirstLine: async (next: { mode?: FirstLineMode; text?: string }): Promise<void> => {
+        const service = ctx.get('settings') as
+          | { update?: (ns: string, values: Record<string, unknown>) => Promise<void> }
+          | undefined
+        if (service?.update === undefined) throw new Error('settings 服务不可用')
+        await service.update(resolveEntryId(ctx), {
+          ...(next.mode === undefined ? {} : { firstLineMode: next.mode }),
+          ...(next.text === undefined ? {} : { firstLineText: next.text }),
+        })
+      },
+    }
+
+    // 配置被改写（插件页开关、热重载、手改 cordis.patch.yml）时同步一次
+    ctx.effect(() =>
+      ctx.on('loader/volatile-update' as never, ((paths: readonly (readonly string[])[]) => {
+        if (paths.length === 0) return
+        reapply?.()
+      }) as never),
+    )
+
+    // ── provider ────────────────────────────────────────────────
+    marvis = createMarvisAdapter({
+      shim,
+      disabledModels,
+      observed,
+      // 不传这个，pi-ai 遇到图片会在出网前直接抛
+      // `pi-ai image input requires the durable attachment service`
+      resolveAttachments: () => ctx.get('attachments'),
+    })
+    reapply = () => marvis?.invalidate()
+
+    releaseAdapter = ctx.llm.registerAdapter([MARVIS_PROVIDER], marvis.adapter)
+    ctx.llm.registerConfigurableProviders([
+      {
+        provider: MARVIS_PROVIDER,
+        displayName: 'Marvis',
+        settingsNs: MARVIS_SETTINGS_NS,
+        settingsPath: [],
+        declared: false,
+      },
+    ])
+
+    ctx.effect(() => () => {
+      releaseAdapter?.()
+    })
+
+    // ── 同源路由（设置卡片）──────────────────────────────────────
+    ctx.inject(['webServer'], (webCtx) => {
+      registerMarvisRoutes(webCtx, { store, observed, settings, logger: webCtx.logger })
+    })
+
+    ctx.effect(() => () => {
+      void shim.close().catch(() => {})
+    })
+
+    ctx.logger.info(`dsh-marvis-connect: shim 已启动 ${shim.baseUrl()}（未登录时请到设置 → 插件 → Marvis 登录）`)
+  })().catch((error: unknown) => {
+    ctx.logger.error('dsh-marvis-connect: 初始化失败', error)
+  })
+}
+
+export { dshHome, MARVIS_PROVIDER }
+export type { MarvisAccount }

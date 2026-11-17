@@ -1,0 +1,24 @@
+# 依赖
+node_modules/
+
+# 本地凭证 / 登录态（任何情况下都不进仓库）
+.marvis-auth.json
+.marvis-observed*.json
+.wps-cookie
+.env
+*.local
+
+# 构建中间产物
+*.tsbuildinfo
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 一次性诊断脚本：读本机登录态 + 打真实上游，不适合公开
+test/inspect-stream.mjs
+test/probe-routing.mjs
+test/probe-served-model.mjs
+test/verify-observed.mjs

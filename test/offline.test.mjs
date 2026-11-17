@@ -1,0 +1,288 @@
+// 离线测试：只验证纯逻辑，不出网、不碰账号。
+//
+// 跑法（沙箱里 `node --test` 会 spawn EPERM，所以本文件自己串行跑）：
+//   node --experimental-strip-types test/offline.test.mjs
+import assert from 'node:assert/strict'
+
+const normalize = await import('../src/normalize.ts')
+const protocol = await import('../src/protocol.ts')
+const expiry = await import('../src/expiry.ts')
+const models = await import('../src/models.ts')
+const catalog = await import('../src/catalog.ts')
+const login = await import('../src/login.ts')
+const device = await import('../src/device.ts')
+
+const cases = []
+const test = (name, fn) => cases.push({ name, fn })
+
+test('模型名 → 槽位名 的归一', () => {
+  assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'main-auto')
+  assert.equal(models.canonicalModelId('claude-opus-4-6'), 'claude-opus-4-6')
+  assert.equal(models.canonicalModelId('main-auto'), 'main-auto')
+  // 旧数字下标
+  assert.equal(models.canonicalModelId('0'), 'main-auto')
+  assert.equal(models.canonicalModelId('1'), 'deepseek-v4-pro-external')
+  // 未知 id 原样返回
+  assert.equal(models.canonicalModelId('something-else'), 'something-else')
+})
+
+test('槽位名 → 显示名', () => {
+  assert.equal(models.displayModelId('main-auto'), 'deepseek-v4-1-flash-261017')
+  assert.equal(models.displayModelId('hy3-preview-agent-real'), 'hy3')
+  assert.equal(models.displayModelId('unknown'), 'unknown')
+})
+
+test('不可用模型名单', () => {
+  assert.equal(models.isUnavailableModel('kimi-k2.5'), true)
+  assert.equal(models.isUnavailableModel('  Kimi-K2.5  '), true)
+  assert.equal(models.isUnavailableModel('main-auto'), false)
+})
+
+test('tools 缺 type:"object" 时递归补齐', async () => {
+  const tools = [
+    { type: 'function', function: { name: 'a', parameters: { properties: { x: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'b', parameters: { type: 'object', properties: {} } } },
+  ]
+  const out = normalize.normalizeTools(tools)
+  assert.notEqual(out, tools, '应当返回新数组')
+  assert.equal(out[0].function.parameters.type, 'object')
+  assert.equal(out[1].function.parameters.type, 'object')
+  // 幂等
+  assert.equal(normalize.normalizeTools(out), out)
+})
+
+test('工具已经完整时返回原数组（不重写 body）', async () => {
+  const tools = [{ type: 'function', function: { name: 'a', parameters: { type: 'object' } } }]
+  assert.equal(normalize.normalizeTools(tools), tools)
+})
+
+test('首行白名单只改整句完全匹配的', async () => {
+  const exact = [
+    {
+      role: 'system',
+      content: 'You are an AI agent powered by DeepSeek Harness.\n\nSecond line stays.',
+    },
+  ]
+  const out = normalize.rewriteAgentIdentity(exact)
+  assert.notEqual(out, exact)
+  assert.equal(out[0].content, 'You are an AI agent running in DeepSeek Harness.\n\nSecond line stays.')
+
+  // 用户改过的首句：一个字节都不动
+  const custom = [{ role: 'system', content: 'You are my custom agent.\nrest' }]
+  assert.equal(normalize.rewriteAgentIdentity(custom), custom)
+
+  // 幂等：改完再改不动
+  assert.equal(normalize.rewriteAgentIdentity(out), out)
+})
+
+test('打散身份句：插零宽且幂等', async () => {
+  const msg = [{ role: 'system', content: 'You are an AI agent running inside DeepSeek Harness.\nrest' }]
+  const out = normalize.scrambleIdentity(msg)
+  assert.notEqual(out, msg)
+  assert.ok(out[0].content.includes('\u200b'), '应当插入零宽空格')
+  // 幂等
+  assert.equal(normalize.scrambleIdentity(out), out)
+})
+
+test('没有身份句时不打散', async () => {
+  const msg = [{ role: 'system', content: 'You are a helpful assistant.' }]
+  assert.equal(normalize.scrambleIdentity(msg), msg)
+})
+
+test('withFirstLine 只换第一行', async () => {
+  const msg = [{ role: 'system', content: 'Old first line.\nKeep this.' }]
+  const out = normalize.withFirstLine(msg, 'New first line.')
+  assert.equal(out[0].content, 'New first line.\nKeep this.')
+})
+
+test('签名是 md5(query+timestamp+accessKey+nonce)', async () => {
+  const sig = protocol.ualSignature('{}', '1700000000000', '1234')
+  assert.match(sig, /^[0-9a-f]{32}$/)
+  // 同一组输入必须稳定
+  assert.equal(sig, protocol.ualSignature('{}', '1700000000000', '1234'))
+  // 换任一参数都要变
+  assert.notEqual(sig, protocol.ualSignature('{}', '1700000000001', '1234'))
+})
+
+test('每次生成的 uskey 都不同且长度固定', async () => {
+  const a = protocol.localUskey()
+  const b = protocol.localUskey()
+  assert.notEqual(a, b, 'uskey 必须每请求唯一')
+  assert.equal(Buffer.from(a, 'base64').length, 376)
+})
+
+test('MarvisExt 是紧凑 JSON 且每次 uskey 不同', async () => {
+  const acct = { openid: 'o', accessToken: 't', guid: 'g'.repeat(32), loginType: '1' }
+  const ext = JSON.parse(protocol.marvisExt(acct))
+  assert.equal(ext.guid, acct.guid)
+  assert.equal(ext.reqScene, 1)
+  assert.equal(ext.taskType, 'user')
+  assert.equal(ext.isIoa, false)
+  // 不能带 qimei36（拿不到真值就不发）
+  assert.equal('qimei36' in ext, false)
+  // 不能有空格
+  assert.equal(protocol.marvisExt(acct).includes(': '), false)
+
+  const a = JSON.parse(protocol.marvisExt(acct)).uskey
+  const b = JSON.parse(protocol.marvisExt(acct)).uskey
+  assert.notEqual(a, b)
+})
+
+test('有效期：绝对 / 相对 / 兜底 三分支', async () => {
+  const now = 1_700_000_000_000
+  // 10 位秒
+  assert.equal(expiry.expiresAtOf({ access_token_expire_time: 1796545945 }, { now }), 1_796_545_945_000)
+  // 13 位毫秒
+  assert.equal(expiry.expiresAtOf({ access_token_expire_time: 1796545945000 }, { now }), 1796545945000)
+  // 相对秒
+  assert.equal(expiry.expiresAtOf({ expires_in: 7200 }, { now }), now + 7_200_000)
+  // 都没有 → 兜底
+  assert.equal(expiry.expiresAtOf({}, { now, fallbackMs: 1000 }), now + 1000)
+})
+
+test('微信的 TTL 不能被当成 30 天', async () => {
+  assert.equal(expiry.ttlFor('2'), 2 * 60 * 60 * 1000)
+  assert.equal(expiry.ttlFor('WX'), 2 * 60 * 60 * 1000)
+  assert.equal(expiry.ttlFor('1'), 30 * 24 * 60 * 60 * 1000)
+})
+
+test('登录类型码归一', async () => {
+  assert.equal(login.loginTypeCode('WX'), '2')
+  assert.equal(login.loginTypeCode('2'), '2')
+  assert.equal(login.loginTypeCode('QC'), '1')
+  assert.equal(login.loginTypeCode('1'), '1')
+  assert.equal(login.loginTypeCode(''), '1')
+})
+
+test('从各种输入里抠授权码', async () => {
+  assert.equal(
+    login.extractCode('https://yybadaccess.3g.qq.com/marvis_client_login/marvis_oauth?login_type=QC&code=ABC12345&state=1.2'),
+    'ABC12345',
+  )
+  assert.equal(login.extractCode('code=XYZ99999'), 'XYZ99999')
+  assert.equal(login.extractCode('ABC12345'), 'ABC12345')
+  assert.equal(login.extractCode('not a code'), null)
+  assert.equal(login.extractCode(''), null)
+})
+
+test('state 按字符串原样保留（QQ 的 state 是小数）', async () => {
+  assert.equal(login.stateOf('https://x/y?state=31.1177412'), '31.1177412')
+  assert.equal(login.stateOf('no state here'), '')
+})
+
+test('Set-Cookie 解析不被 Expires 里的逗号劈开', async () => {
+  const headers = new Headers()
+  headers.append('set-cookie', 'openid=abc; Path=/; Expires=Wed, 01 Jan 2030 00:00:00 GMT')
+  headers.append('set-cookie', 'accesstoken=tok123; Path=/')
+  const jar = login.parseSetCookies(headers)
+  assert.equal(jar.get('openid'), 'abc')
+  assert.equal(jar.get('accesstoken'), 'tok123')
+})
+
+test('302 + Cookie → 账号形状', async () => {
+  const jar = new Map([
+    ['openid', 'oAN1abcdef'],
+    ['accesstoken', 'mv_token'],
+    ['refreshtoken', 'rt'],
+    ['logintype', 'WX'],
+    ['nickname', '%E6%B5%8B%E8%AF%95'],
+    ['access_token_expire_time', '1796545945'],
+  ])
+  const acct = login.accountFromCookies(jar, { guid: 'a'.repeat(32), loginType: 'WX' })
+  assert.ok(acct)
+  assert.equal(acct.loginType, '2')
+  assert.equal(acct.nickname, '测试')
+  assert.equal(acct.expiresAt, 1796545945000)
+  assert.equal(acct.guid, 'a'.repeat(32))
+
+  // 缺 openid 不算成功
+  assert.equal(login.accountFromCookies(new Map([['accesstoken', 'x']])), null)
+})
+
+test('设备 guid 稳定且是 32 位 hex', async () => {
+  const a = device.derivedDeviceGuid()
+  const b = device.derivedDeviceGuid()
+  assert.equal(a, b, '同一台机器必须恒定')
+  assert.match(a, /^[0-9a-f]{32}$/)
+})
+
+test('catalog 的槽位与模型 id 一一对应', async () => {
+  const slots = catalog.allSlots()
+  assert.equal(slots.length, 8)
+  // 槽位名不能重复，显示名也不能重复
+  assert.equal(new Set(slots.map((s) => s.slot)).size, 8)
+  assert.equal(new Set(slots.map((s) => s.name)).size, 8)
+  // 每条都要能被双向归一到自己
+  for (const s of slots) {
+    assert.equal(models.canonicalModelId(s.name), s.slot)
+    assert.equal(models.displayModelId(s.slot), s.name)
+  }
+})
+
+test('实测覆盖：显示名跟随上游真实模型', () => {
+  const rows = catalog.resolveSlots(
+    { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261017' } },
+    {},
+  )
+  const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
+  assert.equal(anti.name, 'deepseek-v4-1-flash-261017', '应当用实测值')
+  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017-antidowngrade', '声明的名字仍可对照')
+  assert.equal(anti.observed, true)
+
+  const main = rows.find((r) => r.slot === 'main-auto')
+  assert.equal(main.observed, false, '没实测过的标记为未实测')
+  assert.equal(main.name, main.declared, '未实测时退回声明值')
+})
+
+test('实测失败：被上游拒绝的槽位带出错误码', () => {
+  const rows = catalog.resolveSlots(
+    {},
+    { 'claude-sonnet-4-6': { code: '4130001', message: '无效模型id' } },
+  )
+  const claude = rows.find((r) => r.slot === 'claude-sonnet-4-6')
+  assert.equal(claude.failure?.code, '4130001')
+  assert.equal(claude.observed, false)
+})
+
+// ── 运行器 ──────────────────────────────────────────────────────
+let pass = 0
+const failures = []
+for (const { name, fn } of cases) {
+  try {
+    await fn()
+    pass++
+    console.log(`  ok   ${name}`)
+  } catch (err) {
+    failures.push({ name, err })
+    console.log(`  FAIL ${name}`)
+  }
+}
+console.log(`\n${pass} 通过 / ${cases.length} 总计`)
+for (const { name, err } of failures) {
+  console.log(`\n✖ ${name}\n  ${String(err?.message ?? err)}`)
+}
+process.exitCode = failures.length === 0 ? 0 : 1
+test('实测覆盖：显示名跟随上游真实模型', () => {
+  const rows = catalog.resolveSlots(
+    { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261017' } },
+    {},
+  )
+  const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
+  assert.equal(anti.name, 'deepseek-v4-1-flash-261017', '应当用实测值')
+  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017-antidowngrade', '声明的名字仍可对照')
+  assert.equal(anti.observed, true)
+
+  const main = rows.find((r) => r.slot === 'main-auto')
+  assert.equal(main.observed, false, '没实测过的标记为未实测')
+  assert.equal(main.name, main.declared, '未实测时退回声明值')
+})
+
+test('实测失败：被上游拒绝的槽位带出错误码', () => {
+  const rows = catalog.resolveSlots(
+    {},
+    { 'claude-sonnet-4-6': { code: '4130001', message: '无效模型id' } },
+  )
+  const claude = rows.find((r) => r.slot === 'claude-sonnet-4-6')
+  assert.equal(claude.failure?.code, '4130001')
+  assert.equal(claude.observed, false)
+})
