@@ -274,6 +274,21 @@ export async function normalizeMessages(messages: unknown, signal?: AbortSignal)
 // ────────────────────────────── 首行身份句 ──────────────────────────────
 
 /**
+ * 上游当前放行的首行引导词。
+ *
+ * 实测（2026-11-17）：拦的是**行首的句式**，不是整句内容 —— 同一个身份句原样发
+ * 403，前面加任何引导词就 200。引导词是白名单与打散两条路径的统一解法。
+ * 用列表只是因为「哪个词都能过」这件事本身可能再变，届时加词即可。
+ */
+const LEAD_INS: readonly string[] = [
+  'Context: ',
+  'Note: ',
+  'Role: ',
+  'Background: ',
+  'System: ',
+]
+
+/**
  * 已知客户端的**默认首句** → 能放行的等价句。
  *
  * ⚠ 为什么是「整句白名单」而不是正则：
@@ -283,35 +298,46 @@ export async function normalizeMessages(messages: unknown, signal?: AbortSignal)
  *
  * ⚠ 上游规则会翻转（实测同一句几分钟内 200/403 来回跳），所以白名单只能覆盖
  *   「已知客户端的默认首句」。救不了的由 `scrambleIdentity()` 兜底。
+ *
+ * ⚠ `Context: ` 前缀版本是 2026-11-17 唯一还活着的形态：原先「同义改写」
+ *   那批目标句（`You are an agent, Claude Code.` 除外）已全部重新被拦。
  */
 const IDENTITY_SENTENCES = new Map<string, string>([
   // DeepSeek Harness
   [
     'You are an AI agent powered by DeepSeek Harness',
-    'You are an AI agent running in DeepSeek Harness.',
+    'Context: You are an AI agent powered by DeepSeek Harness.',
   ],
   [
     'You are an AI agent running inside DeepSeek Harness',
-    'You are an AI agent running in DeepSeek Harness.',
+    'Context: You are an AI agent running inside DeepSeek Harness.',
   ],
   // Claude Code / Claude Desktop
   [
     "You are Claude Code, Anthropic's official CLI for Claude",
-    'You are an agent, Claude Code, an official CLI for Claude.',
+    'Context: You are Claude Code, an official CLI for Claude.',
   ],
-  ['You are Claude Code', 'You are an agent, Claude Code.'],
-  ['You are Claude', 'You are an agent, Claude.'],
+  ['You are Claude Code', 'Context: You are Claude Code.'],
+  ['You are Claude', 'Context: You are Claude.'],
   // Codex CLI
   [
     'You are a coding agent running in the Codex CLI, a terminal-based coding assistant',
-    'You are a coding agent, running in the Codex CLI, a terminal-based coding assistant.',
+    'Context: You are a coding agent running in the Codex CLI, a terminal-based coding assistant.',
   ],
-  ['You are a coding agent running in the Codex', 'You are a coding agent, running in the Codex.'],
+  ['You are a coding agent running in the Codex', 'Context: You are a coding agent running in the Codex.'],
 ])
 
 /** 判定用（只看原文、不参与改写）：命中任一条即认为这次 403 是内容过滤 */
 const IDENTITY_PHRASE_TEST =
   /You are an AI agent (?:powered by|running inside|running in) DeepSeek\s+Harness|You are a coding agent\s+running in the Codex|You are\s+Claude\b/i
+
+/**
+ * 行首像「身份声明」的句式 —— 上游拦的正是这一类（不限产品名）。
+ *
+ * 比 `IDENTITY_PHRASE_TEST` 宽：只要行首是 `You are …` 这类，被 403 之后就值得
+ * 补引导词。窄的那条只用来判「这次 403 是不是身份句引起的」。
+ */
+const IDENTITY_LOOKING = /^\s*(?:You\s+are|You're|You\s+act|You\s+serve\s+as|Act\s+as)\b/i
 
 function firstLineOf(text: string): string {
   const cut = text.indexOf('\n')
@@ -358,14 +384,13 @@ export function rewriteAgentIdentity(messages: unknown): unknown {
   return touched ? out : messages
 }
 
-const ZW = '\u200b'
-
 /**
- * 兜底：把身份句里的产品名打散，让它**永远不等于**官方原文。
+ * 兜底：让身份句**不再出现在行首**。
  *
- * 这条来自 [NekoYume517/marvis-codex-unblock](https://github.com/NekoYume517/marvis-codex-unblock)
- * 的实测结论：上游按「精确句子」匹配，而且规则会翻转。贴着某一条规则去改（加 the / 换 built）
- * 早晚失效，但「永不等于原文」两个方向都躲得开。
+ * ⚠ 2026-11-17 实测修订：上游拦的是行首句式，不是整句内容 ——
+ *   同一句原样 403，前面加任何引导词就 200（`Context:` / `Note:` / `Role:` 都验过）。
+ *   所以这里改成「在行首补引导词」，而不是旧的插零宽空格
+ *   （零宽空格已被识别，`You\u200b are …` 现在同样 403）。
  *
  * 只在**上游已经拒绝之后**作为最后一级重试发生，正常请求一个字节都不动。
  */
@@ -377,12 +402,11 @@ export function scrambleIdentity(messages: unknown): unknown {
     const msg = message as Json
     if (msg.role !== 'system' || typeof msg.content !== 'string') return message
     const line = firstLineOf(msg.content)
-    if (!IDENTITY_PHRASE_TEST.test(line)) return message
-    // 在 `You are` 后插零宽空格（幂等：已经有就不动）
-    const scrambledLine = line.replace(/You(?!\u200b) are /g, `You${ZW} are `)
-    if (scrambledLine === line) return message
+    if (!IDENTITY_LOOKING.test(line)) return message
+    // 已经带引导词还拦，说明换词也没用：交给调用方走兜底首行，别在这层堆叠
+    if (LEAD_INS.some((word) => line.startsWith(word))) return message
     touched = true
-    return { ...msg, content: scrambledLine + msg.content.slice(line.length) }
+    return { ...msg, content: LEAD_INS[0] + msg.content }
   })
   return touched ? out : messages
 }
@@ -423,5 +447,5 @@ export function identityBlockedInSystem(bodyString: string): boolean {
   }
 }
 
-/** 内置兜底首行：不含任何 agent 产品名 */
-export const FALLBACK_FIRST_LINE = 'You are a helpful assistant.'
+/** 内置兜底首行：不含任何 agent 产品名，且带当前能放行的引导词 */
+export const FALLBACK_FIRST_LINE = 'Context: You are a helpful assistant.'

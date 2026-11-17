@@ -121,9 +121,9 @@ const CONTENT_FILTER = /4100406|非法请求/
  * 覆盖的是「已知会被改写、仍被拦」这一种状态：性质是内容过滤，不是密钥或登录。
  */const CONTENT_FILTER_HINT =
   '上游内容过滤拦截：系统提示词首句被当成身份指纹（不是密钥或登录问题）。' +
-  '主流客户端的默认首句（DSH / Claude Code / Codex）会按整句白名单换成等价句；' +
+  '主流客户端的默认首句（DSH / Claude Code / Codex）会按整句白名单换成带引导词的等价句；' +
   '自己改过首句的请求不动。仍被拦说明这句还没进白名单 —— ' +
-  '在设置卡片里打开「被拒绝时打散身份句」，插件会在被拦后把身份句里的产品名打散重试一次。'
+  '在设置卡片里打开「被拒绝时加引导词重试」，插件会在被拦后给首行补一个引导词重试一次。'
 
 function errorResponse(status: number, code: string, message: string, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify({ error: { type: 'upstream_error', code, message } }), {
@@ -356,7 +356,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
       return
     }
 
-    // 403 + 非法请求 = 内容过滤。先按配置做一次「打散身份句」重试。
+    // 403 + 非法请求 = 内容过滤。先按配置做一次「加引导词」重试。
     if (upstream.status === 403 && CONTENT_FILTER.test(text)) {
       if (cfg.mode !== 'off') {
         const retried = await retryScrambled(rawBody, callUpstream, cfg)
@@ -385,7 +385,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     res.end(text || null)
   }
 
-  /** 403 兜底：把身份句打散后重试**一次**；成功返回 Response，失败返回 null */
+  /** 403 兜底：给首行补引导词后重试**一次**；成功返回 Response，失败返回 null */
   async function retryScrambled(
     raw: string,
     callUpstream: (body: string) => Promise<Response>,

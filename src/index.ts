@@ -86,7 +86,7 @@ export const Config = Schema.object({
     .default([])
     .volatile(),
   firstLineMode: Schema.union(['off', 'blocked', 'always'])
-    .description('身份句改写档位：off=只走白名单，blocked=被拒绝时打散重试一次，always=每个请求都换首行')
+    .description('身份句改写档位：off=只走白名单，blocked=被拒绝时加引导词重试一次，always=每个请求都换首行')
     .default('blocked')
     .volatile(),
   firstLineText: Schema.string()

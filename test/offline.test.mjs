@@ -65,7 +65,7 @@ test('首行白名单只改整句完全匹配的', async () => {
   ]
   const out = normalize.rewriteAgentIdentity(exact)
   assert.notEqual(out, exact)
-  assert.equal(out[0].content, 'You are an AI agent running in DeepSeek Harness.\n\nSecond line stays.')
+  assert.equal(out[0].content, 'Context: You are an AI agent powered by DeepSeek Harness.\n\nSecond line stays.')
 
   // 用户改过的首句：一个字节都不动
   const custom = [{ role: 'system', content: 'You are my custom agent.\nrest' }]
@@ -75,18 +75,25 @@ test('首行白名单只改整句完全匹配的', async () => {
   assert.equal(normalize.rewriteAgentIdentity(out), out)
 })
 
-test('打散身份句：插零宽且幂等', async () => {
+test('打散身份句：行首补引导词且幂等', async () => {
   const msg = [{ role: 'system', content: 'You are an AI agent running inside DeepSeek Harness.\nrest' }]
   const out = normalize.scrambleIdentity(msg)
   assert.notEqual(out, msg)
-  assert.ok(out[0].content.includes('\u200b'), '应当插入零宽空格')
+  assert.ok(out[0].content.startsWith('Context: '), '应当在行首补引导词')
   // 幂等
   assert.equal(normalize.scrambleIdentity(out), out)
 })
 
-test('没有身份句时不打散', async () => {
-  const msg = [{ role: 'system', content: 'You are a helpful assistant.' }]
+test('首行不像身份声明时不打散', async () => {
+  const msg = [{ role: 'system', content: 'Be helpful and concise.' }]
   assert.equal(normalize.scrambleIdentity(msg), msg)
+})
+
+test('首行是任意 "You are …" 都会被补引导词', async () => {
+  const msg = [{ role: 'system', content: 'You are a helpful assistant.' }]
+  const out = normalize.scrambleIdentity(msg)
+  assert.notEqual(out, msg)
+  assert.equal(out[0].content, 'Context: You are a helpful assistant.')
 })
 
 test('withFirstLine 只换第一行', async () => {

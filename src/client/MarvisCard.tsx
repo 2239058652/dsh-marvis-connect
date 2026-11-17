@@ -461,7 +461,7 @@ export function MarvisCard(): React.JSX.Element {
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {(
             [
-              ['blocked', '被拒绝时打散重试（推荐）'],
+              ['blocked', '被拒绝时加引导词重试（推荐）'],
               ['always', '每个请求都换首行'],
               ['off', '只走白名单'],
             ] as const
