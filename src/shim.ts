@@ -468,6 +468,33 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
   }
 
   /**
+   * 从响应头里取真实模型名。
+   *
+   * ⚠ 2026-11-18 起上游把 body 里的 `model` 统一写成 `default`，真实模型名
+   *   只在响应头里。三种形态（按可靠性从高到低）：
+   *
+   *     marvis-routed: true + marvis-routed-model: qwen-finetune-Dpo-1020
+   *       → 被路由到了别的模型，这个才是真实名
+   *     marvis-actual-model: hy3
+   *       → 人类可读的模型名
+   *     marvis-actual-model: server:289638
+   *       → 服务端编号，不是模型名，**不能当显示名**
+   *
+   * 没有可读名字时返回空串，调用方回落到 body 里的 `model`。
+   */
+  function modelFromHeaders(headers: Headers): string {
+    const routedModel = headers.get('marvis-routed-model')
+    if (routedModel !== null && routedModel.trim() !== '') return routedModel.trim()
+
+    const actual = headers.get('marvis-actual-model')
+    if (actual === null) return ''
+    const name = actual.trim()
+    // `server:NNNNNN` 是内部编号，不是模型名
+    if (name === '' || name.startsWith('server:')) return ''
+    return name
+  }
+
+  /**
    * 从响应首块的文本里抠出 `model` 字段。
    *
    * 两种形态都要认：
@@ -531,12 +558,18 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
 
     const record = (served: string): void => {
       if (probed || served === '' || slot === '') return
+      // `default` 是上游的占位值（2026-11-18 起 body 里恒为它），不是模型名
+      if (served === 'default') return
       probed = true
       const prev = observed?.servedOf(slot)
       observed?.noteServed(slot, served)
       // 槽位对应的真实模型变了：通知上层刷新模型列表
       if (prev !== served) onServedChange?.()
     }
+
+    // 响应头里的名字比 body 可靠（body 现在恒为 `default`），先试它
+    const fromHeaders = modelFromHeaders(upstream.headers)
+    if (fromHeaders !== '') record(fromHeaders)
 
     try {
       while (true) {

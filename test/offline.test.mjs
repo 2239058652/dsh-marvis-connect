@@ -311,6 +311,32 @@ test('model id 用声明名，不随上游路由漂移', () => {
   )
 })
 
+test('响应头取真实模型名：routed > actual > 空', () => {
+  const pick = (h) => {
+    const get = (k) => (k in h ? h[k] : null)
+    const routed = get('marvis-routed-model')
+    if (routed !== null && routed.trim() !== '') return routed.trim()
+    const actual = get('marvis-actual-model')
+    if (actual === null) return ''
+    const name = actual.trim()
+    if (name === '' || name.startsWith('server:')) return ''
+    return name
+  }
+  // 被路由到别的模型时，routed-model 才是真实名
+  assert.equal(
+    pick({ 'marvis-routed-model': 'qwen-finetune-Dpo-1020', 'marvis-actual-model': 'server:289638' }),
+    'qwen-finetune-Dpo-1020',
+  )
+  // 人类可读的 actual-model
+  assert.equal(pick({ 'marvis-actual-model': 'hy3' }), 'hy3')
+  // `server:NNNNNN` 是内部编号，不能当显示名
+  assert.equal(pick({ 'marvis-actual-model': 'server:289638' }), '')
+  // 都没有
+  assert.equal(pick({}), '')
+  // routed 是空白时回落到 actual
+  assert.equal(pick({ 'marvis-routed-model': '   ', 'marvis-actual-model': 'hy3' }), 'hy3')
+})
+
 // ── 运行器 ──────────────────────────────────────────────────────
 let pass = 0
 const failures = []
