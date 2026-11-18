@@ -2,7 +2,7 @@
 
 把 **腾讯 Marvis**（应用宝 AI 助手）的模型接进 [DeepSeek Harness](https://github.com/deepseek-ai)。
 
-用 QQ / 微信 登录，不需要 API key，**也不需要安装 Marvis 客户端**。
+用 QQ / 微信 登录，不需要 API key。**需要一份 `beacon_wrapper.dll`**（见下）。
 
 > 非官方插件。Marvis 是腾讯的产品，本插件只是把它的模型网关接到 DSH，与腾讯无关。
 
@@ -10,23 +10,46 @@
 
 | | |
 |---|---|
-| **模型** | DeepSeek V4.1 Flash、Claude Sonnet/Opus 4.6、GPT-5.4、Hy3、HY-Vision 2.0 —— 共 8 个 |
+| **模型** | Marvis 智能路由、DeepSeek V4.1 Flash、DeepSeek V4 Flash、Hy3、Hy4、HY-Vision 2.0 |
 | **流式** | ✅ SSE 逐 token（上游本来就是标准 OpenAI 协议，原样透传） |
 | **思考** | ✅ `reasoning_content` 可见 |
 | **工具调用** | ✅ 完整 function calling |
 | **系统提示词** | ✅ 完全可替换 |
 | **额度** | 一个号每天 1000 万**计费** token（缓存免费 + 输入输出五折） |
 
-## 为什么不需要安装客户端
+## 关于 native/ 里的 DLL
 
-请求头 `Ual-Access-MarvisExt` 里要带一个 `uskey`（设备指纹）和一个 `guid`（设备 ID）。
+请求头 `Ual-Access-MarvisExt` 里要带两部分设备指纹：
 
-- **`uskey` 由本地随机生成**。上游只校验「**每请求唯一**」，不校验内容 —— 实测纯随机 32 字节、
-  带真实前缀、甚至空串都能过（见 [marvis2api 的逆向报告](https://github.com/Zhengyuuuui/marvis2api/blob/main/FINDINGS.md) §2.3）。
-- **`guid` 在没有客户端时用「机器名 + 用户名」派生**，同一台机器恒定不变。
+| 字段 | 作用 | 从哪来 |
+|---|---|---|
+| `qimei36` | 设备指纹（36 位 hex） | `beacon_get_qimei()`，由 Qimei SDK 算出 |
+| `uskey` | 每请求一次的签名串（504 字符） | `beacon_get_uskey()`，按 `bus_info` 现算 |
 
-本插件实测：拿派生 guid + 随机 uskey 打上游，回的是 `401 4100403 登录态过期`
-（说明风控放行，一路走到登录态校验），而不是 `4100404 风控拦截`。
+**2026-11-17 16:42 起上游收紧了校验**：随机 uskey 一律 `403 4100404`。
+实测逐变量隔离后确认，只有一种组合能过：
+
+```
+beacon 现算的 uskey  +  bus_info 里 originOpenID 填真实 openid
+```
+
+而这两个 API 都在腾讯的 `beacon_wrapper.dll` 里。所以插件的 `native/` 目录要放：
+
+```
+native/
+  beacon_wrapper.dll   3.5 MB
+  qimei.dll            0.9 MB
+  beacon_sdk.dll       2.6 MB
+  marvis_seckv.dll     6.1 MB
+```
+
+从已安装的 Marvis 客户端 `Application\<版本>\win32-native\` 拷来。
+**拷完就可以卸载客户端了** —— 插件只依赖这几个文件，不依赖客户端运行。
+
+详见 [native/README.md](native/README.md)。这几个 DLL **不进 git 仓库**（
+不是我们的代码，也有再分发问题）。
+
+找不到 DLL 时插件会静默退回随机 uskey，请求会被上游 403。
 
 ## 装
 
@@ -91,42 +114,57 @@ DSH 的部分工具（如 `bash`）会省略它，**只要有一个工具缺 typ
 
 设置卡片里可以切换这三档：`被拒绝时加引导词重试`（默认）/ `每个请求都换首行` / `只走白名单`。
 
-### 3. 模型 id 是槽位名，且模型列表跟着实测走
+### 3. 模型 id 是槽位名，真实模型由服务端决定
 
-请求体里的 `model` 必须是**槽位名**（`main-auto`、`claude-sonnet-4-6`…），
+请求体里的 `model` 必须是**槽位名**（`main-auto`、`hy4`…），
 传真实模型名会回 400「无效模型 id」。
 
-但槽位只是**服务端的路由槽**，真实模型由服务端按账号决定。同一个槽位：
+但槽位只是**服务端的路由槽**，真实模型由服务端按账号决定。实测（2026-11-18）：
 
-- 不同账号可能落到不同快照，旧快照的名字还不固定；
-- 某些槽位在某个账号上根本不存在，上游回 `4130001 无效模型id`。
+| 界面显示 | 内部槽位 | 上游实际返回 |
+|---|---|---|
+| Marvis 智能路由 | `main-auto` | `qwen-finetune-Dpo-1020` |
+| deepseek-v4-1-flash-261017 | `deepseek-v4-pro-external` | 同名 |
+| deepseek-v4-flash-ga-260731 | `hy3-preview-agent` | 同名 |
+| hy3 | `hy3-preview-agent-real` | 同名 |
+| HY-Vision-2.0-instruct | `hunyuan-turbos-vision` | 同名 |
+| hy4 | `hy4` | 同名 |
 
-所以本插件的模型列表**跟随上游响应里的 `model` 字段**：
+`main-auto` 是唯一的智能路由槽位，服务端按任务难度挑模型。
+
+**已下线的槽位**（回 `4130001 无效模型id`）不再列表：
+`claude-sonnet-4-6`、`claude-opus-4-6`、`gpt-5.4`。
+
+模型名跟着上游响应里的 `model` 字段走：
 
 - 成功一次，就把这个槽位实际跑的模型名记进 `$DSH_HOME/.marvis-observed.json`，
   选择器和卡片改用实测名显示（和静态声明不同时标「实测」）。
 - 上游明确拒绝过的槽位标「不可用」，不再出现在选择器里。
 - 换账号后实测结果可能不同，卡片上会重新累积。
 
-实测示例（2026-11-17，一个 QQ 号）：
+> ⚠ 响应头里的 `marvis-actual-model` 是腾讯内部的**槽位代号**
+> （如 `deepseek-v4.1-flash-external`），**不是**模型名，不能拿来显示。
+> 只有响应体的 `model` 字段才是真名；它是 `default` 时才回退到响应头。
 
-| 槽位 | 上游实际返回 | 结果 |
-|---|---|---|
-| `main-auto` | deepseek-v4-1-flash-261017 | ✓ |
-| `deepseek-v4-pro-external` | deepseek-v4-1-flash-261017 | ✓（和 main-auto 同一个模型） |
-| `hy3-preview-agent` | deepseek-v4-flash-ga-260731 | ✓ |
-| `hy3-preview-agent-real` | hy3 | ✓ |
-| `hunyuan-turbos-vision` | HY-Vision-2.0-instruct | ✓ |
-| `claude-sonnet-4-6` / `claude-opus-4-6` / `gpt-5.4` | — | ✗ 4130001 无效模型id |
+## 常驻的 Python 进程
 
-> 那三个不是插件写错了槽位名，是这个账号没开通。换号可能就通了，
-> 所以插件不写死删除它们，只按实测结果标记。
+插件第一次请求 Marvis 模型时，会拉起一个常驻的 Python 进程：
 
-想看当前账号的真实路由，跑：
-
-```bash
-node test/probe-served-model.mjs
 ```
+python -u scripts/uskey-provider.py <native 目录>
+```
+
+它只做一件事：持有 `beacon_wrapper.dll`，从 stdin 逐行收 `bus_info`、
+算出 uskey 从 stdout 吐回。为什么要常驻：单次 `python -c` 要 500ms+，
+常驻后一次生成约 100ms。
+
+几个要点：
+
+- **只有请求 Marvis 模型时才启动**。用别家的 provider 不会拉起它。
+- DSH 退出时插件会关掉它；即使进程被强杀，stdin 一断它也会自己退。
+- 每次启动前会清掉上一次留下的 `%APPDATA%\Tencent\Marvis\db\bc_*.db-wal`
+  （Qimei SDK 的上报日志，实测每次调用追加一条、只涨不落）。
+  设备指纹在主库 `bc_*.db` 里，删 WAL 不影响设备身份。
 
 ## 测试
 
