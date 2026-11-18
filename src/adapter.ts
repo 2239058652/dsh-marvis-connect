@@ -81,8 +81,8 @@ function toPiModel(slot: ResolvedSlot, baseUrl: string): Model<Api> {
     // ⚠ DSH 侧的 model id **必须**用静态声明名，不能跟实测名走。
     //   上游会在同一槽位上随机改路由（实测 main-auto 20 次里 2 次回旧快照），
     //   跟着实测改 id 会让：① 会话里存的 model id 失效（UNKNOWN_MODEL）；
-    //   ② disabledModels 按显示名匹配时把别的槽位误伤掉。
-    //   实测名只用在 name（选择器上给人看的那个）和徽标里。
+    //   ② 选择器上出现两个同名条目，用户点到另一个就把模型切走了。
+    //   实测名只在 `/api/marvis/status` 里以 `served` 字段给界面当副标题。
     id: slot.declared,
     name: slot.name,
     api: 'openai-completions',

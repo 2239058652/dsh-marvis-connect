@@ -80,10 +80,11 @@ function accountLabel(account: MarvisAccount): string {
 
 function modelView(slot: ResolvedSlot) {
   return {
-    // id 用静态声明名（与 adapter 的 model id 一致）；实测名放在 declared 之外的 name 上
+    // id 与 name 都是静态声明名：选择器上的标签永远不变，实测名单独放 served
     id: slot.declared,
     name: slot.name,
     slot: slot.slot,
+    ...(slot.served === undefined ? {} : { served: slot.served }),
     contextWindow: slot.contextWindow,
     maxTokens: slot.maxTokens,
     supportsImages: slot.supportsImages,
@@ -130,7 +131,7 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
                 guid: maskToken(account.guid),
               }),
           deviceGuid: maskToken(deviceGuid()),
-          // 显示名跟随实测：槽位只是路由槽，真实模型由服务端按账号决定
+          // name 恒为静态声明名；上游实测名单独给 served（只做展示，不当标签）
           models: resolveSlots(observed.get().served, observed.get().failed).map((slot) => ({
             ...modelView(slot),
             declared: slot.declared,

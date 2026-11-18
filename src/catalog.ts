@@ -135,10 +135,21 @@ export const DEFAULT_MODEL_NAME = TABLE[0].name
 
 /** 一个槽位的**有效**状态：静态声明 + 实测覆盖 */
 export interface ResolvedSlot extends MarvisSlot {
-  /** 有效显示名 —— 实测过就用实测值，否则用静态声明 */
+  /**
+   * 显示名 —— **恒等于静态声明值**，只有静态表能改它。
+   *
+   * ⚠ 2026-11-18 修正：这里以前会跟随上游实测名，结果是同一个槽位在下拉里
+   *   反复改名，甚至改成跟**别的槽位**同名的字符串（`main-auto` 被改叫
+   *   `deepseek-v4-1-flash-261017`，与 `deepseek-v4-pro-external` 撞名），
+   *   用户点到同名的那条就把模型切走了。上游的 `model` 字段还会回 `default`
+   *   （占位）或 `server:NNNNNN`（内部编号），根本不是可用作标签的值。
+   *   实测名只放在 `served` 里供展示，不参与任何标识或过滤。
+   */
   name: string
-  /** 静态表里声明的显示名（对照用） */
+  /** 静态表里声明的显示名（与 `name` 相同，保留给老调用方） */
   declared: string
+  /** 上游实测到的真实模型名；没测到（或只回 `default`）时为空 */
+  served?: string
   /** 是否已实测 */
   observed: boolean
   /** 实测到上游明确拒绝时的错误码；能用时为 undefined */
@@ -148,8 +159,8 @@ export interface ResolvedSlot extends MarvisSlot {
 /**
  * 把静态表与实测结果合并成「当前有效」的槽位列表。
  *
- * ⚠ 显示名以**实测为准**：槽位只是服务端的路由槽，真实模型由服务端按账号决定。
- *   没实测过的条目退回静态声明值（并在卡片上标注「未实测」）。
+ * ⚠ 显示名**不跟随**上游：槽位只是服务端的路由槽，实测名只写进 `served`
+ *   供界面当副标题显示。理由见 `ResolvedSlot.name`。
  *
  * @param served 槽位名 → 上游实测到的模型名
  * @param failed 槽位名 → 最后一次失败记录
@@ -163,8 +174,9 @@ export function resolveSlots(
     const fail = failed[slot.slot]
     return {
       ...slot,
-      name: hit ?? slot.name,
+      name: slot.name,
       declared: slot.name,
+      ...(hit === undefined ? {} : { served: hit }),
       observed: hit !== undefined,
       ...(fail === undefined ? {} : { failure: { code: fail.code, message: fail.message } }),
     }

@@ -37,8 +37,10 @@ interface StatusView {
   models: {
     /** DSH 侧 model id（静态声明名） */
     id: string
-    /** 上游实测到的真实模型名 */
+    /** 显示名 —— 恒等于 id，不随上游漂 */
     name?: string
+    /** 上游实测到的真实模型名，只做展示（会变，也可能是 `default`） */
+    served?: string
     slot: string
     contextWindow: number
     maxTokens: number
@@ -271,8 +273,8 @@ export function MarvisComposerBadge({
                         ? `槽位 ${modelId === undefined ? '-' : '未在上游实测到'}`
                         : `槽位 ${model.slot}`}
                     </div>
-                    {model?.name !== undefined && model.name !== model.id
-                      ? <div className={CSS.modelMeta}>上游实际返回 {model.name}</div>
+                    {model?.served !== undefined && model.served !== model.id
+                      ? <div className={CSS.modelMeta}>上游实际返回 {model.served}</div>
                       : null}
                     {model === undefined
                       ? null

@@ -13,8 +13,15 @@ import { useCallback, useEffect, useState } from 'react'
 interface ModelInfo {
   /** DSH 侧的 model id —— 恒等于静态声明名，不随上游路由漂 */
   id: string
-  /** 上游实测到的真实模型名（没实测过时等于 id） */
+  /** 选择器/卡片上的显示名 —— 恒等于 id，不随上游漂 */
   name?: string
+  /**
+   * 上游实测到的真实模型名，只做展示。
+   *
+   * ⚠ 不参与任何标识或过滤：上游会在同一个槽位上改路由，value 会变，
+   *   还会回 `default`（占位）或 `server:NNNNNN`（内部编号）。
+   */
+  served?: string
   slot: string
   contextWindow: number
   maxTokens: number
@@ -511,8 +518,8 @@ export function MarvisCard(): React.JSX.Element {
                 title={
                   dead
                     ? `上游拒绝：${m.unavailable?.code} ${m.unavailable?.message ?? ''}`
-                    : m.name !== undefined && m.name !== m.id
-                      ? `声明名 ${m.id} → 上游实测 ${m.name}`
+                    : m.served !== undefined && m.served !== m.id
+                      ? `声明名 ${m.id} → 上游实测 ${m.served}`
                       : undefined
                 }
                 style={{
@@ -546,8 +553,8 @@ export function MarvisCard(): React.JSX.Element {
                 {!dead && m.observed === false && (
                   <span style={{ color: C.labelTertiary, fontSize: 11 }}>未实测</span>
                 )}
-                {!dead && m.name !== undefined && m.name !== m.id && (
-                  <span style={{ color: C.warn, fontSize: 11 }}>实测 {m.name}</span>
+                {!dead && m.served !== undefined && m.served !== m.id && (
+                  <span style={{ color: C.warn, fontSize: 11 }}>实测 {m.served}</span>
                 )}
                 <span style={{ color: C.labelTertiary, fontSize: 11 }}>
                   {m.supportsImages ? '图片 ' : ''}

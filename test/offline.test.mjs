@@ -286,19 +286,22 @@ test('catalog 的槽位与模型 id 一一对应', async () => {
   }
 })
 
-test('实测覆盖：显示名跟随上游真实模型', () => {
+test('实测不改变显示名，只写进 served', () => {
   const rows = catalog.resolveSlots(
     { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261018' } },
     {},
   )
   const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
-  assert.equal(anti.name, 'deepseek-v4-1-flash-261018', '应当用实测值')
-  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017', '没实测时是静态表里的真名')
+  // 显示名恒定：上游改路由不该让下拉里的文字变化
+  assert.equal(anti.name, 'deepseek-v4-1-flash-261017', '显示名不跟随实测')
+  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017')
+  assert.equal(anti.served, 'deepseek-v4-1-flash-261018', '实测名单独给 served')
   assert.equal(anti.observed, true)
 
   const main = rows.find((r) => r.slot === 'main-auto')
   assert.equal(main.observed, false, '没实测过的标记为未实测')
-  assert.equal(main.name, main.declared, '未实测时退回声明值')
+  assert.equal(main.name, main.declared, '未实测时等于声明值')
+  assert.equal(main.served, undefined, '没实测就没有 served')
 })
 
 test('实测失败：被上游拒绝的槽位带出错误码', () => {
@@ -311,20 +314,21 @@ test('实测失败：被上游拒绝的槽位带出错误码', () => {
   assert.equal(main.observed, false)
 })
 
-test('model id 用声明名，不随上游路由漂移', () => {
-  // 同一个槽位，上游这次返回了别的模型
-  const rows = catalog.resolveSlots({ 'main-auto': { served: 'deepseek-v4-flash-ga-260731' } }, {})
+test('上游改路由不会造成选择器重名', () => {
+  // 复现 2026-11-18 的事故：main-auto 被实测成另一个槽位的声明名
+  const rows = catalog.resolveSlots({ 'main-auto': { served: 'deepseek-v4-1-flash-261017' } }, {})
+  const names = rows.map((r) => r.name)
+  assert.equal(new Set(names).size, names.length, '显示名必须互不相同')
   const main = rows.find((r) => r.slot === 'main-auto')
-  // 声明名（= DSH 侧 model id）必须稳定；实测名只出现在 name 上
-  assert.equal(main.declared, 'Marvis 智能路由')
-  assert.equal(main.name, 'deepseek-v4-flash-ga-260731')
+  assert.equal(main.name, 'Marvis 智能路由')
+  assert.equal(main.served, 'deepseek-v4-1-flash-261017')
 
   // disabledModels 按声明名匹配时，不会误伤 main-auto
-  const blocked = new Set(['deepseek-v4-flash-ga-260731'])
+  const blocked = new Set(['deepseek-v4-1-flash-261017'])
   const visible = rows.filter((r) => !blocked.has(r.declared))
   assert.ok(
     visible.some((r) => r.declared === 'Marvis 智能路由'),
-    'main-auto 不该被另一个槽位的同实测名藏掉',
+    'main-auto 不该被另一个槽位的实测名藏掉',
   )
 })
 
@@ -391,27 +395,3 @@ for (const { name, err } of failures) {
   console.log(`\n✖ ${name}\n  ${String(err?.message ?? err)}`)
 }
 process.exitCode = failures.length === 0 ? 0 : 1
-test('实测覆盖：显示名跟随上游真实模型', () => {
-  const rows = catalog.resolveSlots(
-    { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261017' } },
-    {},
-  )
-  const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
-  assert.equal(anti.name, 'deepseek-v4-1-flash-261017', '应当用实测值')
-  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017-antidowngrade', '声明的名字仍可对照')
-  assert.equal(anti.observed, true)
-
-  const main = rows.find((r) => r.slot === 'main-auto')
-  assert.equal(main.observed, false, '没实测过的标记为未实测')
-  assert.equal(main.name, main.declared, '未实测时退回声明值')
-})
-
-test('实测失败：被上游拒绝的槽位带出错误码', () => {
-  const rows = catalog.resolveSlots(
-    {},
-    { 'claude-sonnet-4-6': { code: '4130001', message: '无效模型id' } },
-  )
-  const claude = rows.find((r) => r.slot === 'claude-sonnet-4-6')
-  assert.equal(claude.failure?.code, '4130001')
-  assert.equal(claude.observed, false)
-})
