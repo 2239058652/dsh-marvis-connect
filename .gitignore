@@ -11,6 +11,11 @@ node_modules/
 # 构建中间产物
 *.tsbuildinfo
 
+# 腾讯 Qimei SDK 的二进制（13MB，从 Marvis 客户端的 win32-native 目录拷来）
+# 不入库：不是我们的代码，也有再分发的版权问题。
+# 需要的话按 native/README.md 自己拷一份到 native/。
+native/*.dll
+
 # 编辑器 / 系统
 .vscode/
 .idea/
