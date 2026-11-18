@@ -269,6 +269,11 @@ class UskeyProvider {
   /** 生成一次；失败返回 undefined */
   async generate(busInfo: string, timeoutMs = 8000): Promise<UskeyResult | undefined> {
     if (this.#child === undefined) {
+      // ⚠ 必须在本进程加载 DLL **之前**清 WAL：
+      //   上一次运行留下的 WAL 只有在没有任何进程持有句柄时才删得掉。
+      //   放到这里是因为插件 close() 依赖 dispose 钩子，而 DSH 被强杀时
+      //   那个钩子不会跑（实测重启后 WAL 原封不动）。
+      trimQimeiWal()
       this.#child = this.#spawn()
       if (this.#child === undefined) return undefined
       // 等 provider 打印 ready —— 用标志位 + 轮询，别用 stdout.once('data')：
