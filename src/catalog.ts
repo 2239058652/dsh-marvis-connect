@@ -94,6 +94,17 @@ const TABLE: readonly MarvisSlot[] = [
     supportsImages: true,
     efforts: [],
   },
+  {
+    // `common-config.json` 的 `model_show_desc` 里写着「Hy4、Deepseek V4.1 flash」，
+    // 之前漏了这条。实测 `hy4` 与 `hy4-preview` 是同一个槽位（都回 actual=hy4）；
+    // reasoning_effort 的 low / high / max 三档都接受，响应里有 reasoning_content。
+    slot: 'hy4',
+    name: 'hy4',
+    contextWindow: 1_000_000,
+    maxTokens: DEFAULT_OUTPUT,
+    supportsImages: true,
+    efforts: ['low', 'high', 'max'],
+  },
 ]
 
 /** 全部槽位（展示顺序即此顺序） */

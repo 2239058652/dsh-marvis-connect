@@ -273,8 +273,8 @@ test('conv / resp id 形态正确且每次不同', async () => {
 
 test('catalog 的槽位与模型 id 一一对应', async () => {
   const slots = catalog.allSlots()
-  // 2026-11-18 按实测重写后剩 5 条（两个 claude 槽位和 gpt-5.4 已下线）
-  assert.equal(slots.length, 5)
+  // 2026-11-18 按实测重写后剩 6 条（两个 claude 槽位和 gpt-5.4 已下线，补了 hy4）
+  assert.equal(slots.length, 6)
   // 槽位名不能重复，显示名也不能重复
   assert.equal(new Set(slots.map((s) => s.slot)).size, slots.length)
   assert.equal(new Set(slots.map((s) => s.name)).size, slots.length)
