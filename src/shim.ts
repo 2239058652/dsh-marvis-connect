@@ -468,19 +468,17 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
   }
 
   /**
-   * 从响应头里取真实模型名。
+   * 从响应头里取模型名（**兜底**用）。
    *
-   * ⚠ 2026-11-18 起上游把 body 里的 `model` 统一写成 `default`，真实模型名
-   *   只在响应头里。三种形态（按可靠性从高到低）：
+   * ⚠ 响应头里的名字是腾讯内部的槽位代号，不是真实模型名：
+   *     marvis-actual-model: deepseek-v4.1-flash-external   ← 代号
+   *     body.model:          deepseek-v4-1-flash-261017     ← 真实模型
+   *   所以只有在 body 拿不到真实名（为 `default` 或缺失）时才用它。
    *
+   * 三种形态（按可靠性从高到低）：
    *     marvis-routed: true + marvis-routed-model: qwen-finetune-Dpo-1020
-   *       → 被路由到了别的模型，这个才是真实名
-   *     marvis-actual-model: hy3
-   *       → 人类可读的模型名
-   *     marvis-actual-model: server:289638
-   *       → 服务端编号，不是模型名，**不能当显示名**
-   *
-   * 没有可读名字时返回空串，调用方回落到 body 里的 `model`。
+   *     marvis-actual-model: hy4
+   *     marvis-actual-model: server:289638    ← 内部编号，不能用
    */
   function modelFromHeaders(headers: Headers): string {
     const routedModel = headers.get('marvis-routed-model')
@@ -567,9 +565,8 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
       if (prev !== served) onServedChange?.()
     }
 
-    // 响应头里的名字比 body 可靠（body 现在恒为 `default`），先试它
-    const fromHeaders = modelFromHeaders(upstream.headers)
-    if (fromHeaders !== '') record(fromHeaders)
+    // 响应头只是兜底：body 里有真名就用 body（响应头是内部代号）
+    const headFallback = modelFromHeaders(upstream.headers)
 
     try {
       while (true) {
@@ -584,15 +581,18 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
           head += Buffer.from(value).toString('utf8')
           const served = modelFromChunk(head)
           if (served !== '') {
-            record(served)
+            // body 给了名字：是 `default` 就说明没真名，用响应头兜底
+            record(served === 'default' ? headFallback : served)
             head = ''
           } else if (head.length > 64 * 1024) {
             // 攒太多还没认出来（异常形状）：放弃，别让 head 无限增长
-            probed = true
+            record(headFallback)
             head = ''
           }
         }
       }
+      // 流结束还没确定：用响应头兜底
+      if (!probed) record(headFallback)
     } catch (err) {
       logger?.warn('dsh-marvis-connect: 上游流中断', err)
     } finally {

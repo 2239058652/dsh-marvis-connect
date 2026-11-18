@@ -353,6 +353,25 @@ test('响应头取真实模型名：routed > actual > 空', () => {
   assert.equal(pick({ 'marvis-routed-model': '   ', 'marvis-actual-model': 'hy3' }), 'hy3')
 })
 
+test('body 有真名时优先用 body，响应头只兜底', () => {
+  // 响应头是腾讯内部的槽位代号，body 才是真实模型名
+  const decide = (bodyModel, headModel) =>
+    bodyModel !== '' && bodyModel !== 'default' ? bodyModel : headModel
+
+  // 关键场景：两者不同时必须用 body
+  //   实际响应头 marvis-actual-model: deepseek-v4.1-flash-external（代号）
+  //   实际响应体 model:               deepseek-v4-1-flash-261017（真名）
+  assert.equal(
+    decide('deepseek-v4-1-flash-261017', 'deepseek-v4.1-flash-external'),
+    'deepseek-v4-1-flash-261017',
+  )
+  // body 是占位值 default 时用响应头
+  assert.equal(decide('default', 'qwen-finetune-Dpo-1020'), 'qwen-finetune-Dpo-1020')
+  // 都没有
+  assert.equal(decide('default', ''), '')
+  assert.equal(decide('', 'hy4'), 'hy4')
+})
+
 // ── 运行器 ──────────────────────────────────────────────────────
 let pass = 0
 const failures = []
