@@ -38,20 +38,15 @@ const MODEL_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(
 /**
  * 已下线的旧显示名 → 当前槽位。
  *
- * ⚠ 2026-11-18 静态表按实测重写后，`main-auto` 的显示名从
- *   `deepseek-v4-1-flash-261017` 改成了 `Marvis 智能路由`。已有会话里存的是
- *   旧名，不在这里兜底的话会被当成未知 id 原样发给上游（400 无效模型id）。
- *
- * 下面几条都是「上一版静态表里的名字」→ 它当时对应的槽位。
+ * ⚠ 只在「这个名字不在当前静态表里」时才生效 —— 见 canonicalModelId 的查找顺序。
+ *   否则会跟当前的真实模型名撞车：`deepseek-v4-1-flash-261017` 曾经是
+ *   `main-auto` 的显示名，现在却是 `deepseek-v4-pro-external` 的真实模型名。
  */
 const LEGACY_DISPLAY_ALIASES: Readonly<Record<string, string>> = {
   'deepseek-v4-pro-202606': 'deepseek-v4-pro-external',
-  // 上一版 main-auto 的显示名
-  'deepseek-v4-1-flash-261017': 'main-auto',
-  // 上一版 deepseek-v4-pro-external 的显示名
+  // 上一版 main-auto 的显示名 —— 现在它已经是别的槽位的真名，所以这条仅作兜底，
+  // 实际不会被命中（SLOT_BY_NAME 先于它查找）。留着是为了老版本升级路径。
   'deepseek-v4-1-flash-261017-antidowngrade': 'deepseek-v4-pro-external',
-  // 上一版 hy3-preview-agent 的显示名
-  'deepseek-v4-flash-ga-260731': 'hy3-preview-agent',
   // 已下线的槽位：老会话里存过这些名字，归一到一个能用的槽位上
   'claude-sonnet-4-6': 'main-auto',
   'claude-opus-4-6': 'main-auto',
@@ -61,11 +56,16 @@ const LEGACY_DISPLAY_ALIASES: Readonly<Record<string, string>> = {
 /**
  * 把任意模型 id 归一成上游接受的**槽位名**；未知 id 原样返回。
  *
- * 支持：旧数字下标、已下线的旧显示名、真实模型名、已经是槽位名。
+ * ⚠ 查找顺序很重要：
+ *   1. `SLOT_BY_NAME`（当前静态表里的真名）—— 必须最优先，
+ *      否则旧别名会把「碰巧同名」的新槽位抢走；
+ *   2. `MODEL_ALIASES`（旧数字下标）；
+ *   3. `LEGACY_DISPLAY_ALIASES`（已下线的旧名）；
+ *   4. 已经是槽位名就原样返回。
  */
 export function canonicalModelId(model: unknown): string {
   const id = String(model ?? '')
-  return MODEL_ALIASES[id] ?? LEGACY_DISPLAY_ALIASES[id] ?? SLOT_BY_NAME.get(id) ?? id
+  return SLOT_BY_NAME.get(id) ?? MODEL_ALIASES[id] ?? LEGACY_DISPLAY_ALIASES[id] ?? id
 }
 
 /** 槽位名 → 真实模型名（卡片与选择器显示用）；未知 id 原样返回 */

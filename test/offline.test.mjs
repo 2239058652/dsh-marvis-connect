@@ -17,7 +17,10 @@ const cases = []
 const test = (name, fn) => cases.push({ name, fn })
 
 test('模型名 → 槽位名 的归一', () => {
-  assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'main-auto')
+  // `deepseek-v4-1-flash-261017` 现在是 deepseek-v4-pro-external 的真实模型名，
+  // 优先于它历史上作为 main-auto 显示名的旧身份
+  assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'deepseek-v4-pro-external')
+  assert.equal(models.canonicalModelId('Marvis 智能路由'), 'main-auto')
   // 已下线的槽位：老会话里存过，归一到一个能用的槽位上
   assert.equal(models.canonicalModelId('claude-opus-4-6'), 'main-auto')
   assert.equal(models.canonicalModelId('main-auto'), 'main-auto')
@@ -35,17 +38,15 @@ test('槽位名 → 显示名', () => {
 })
 
 test('已下线的旧显示名仍能归一到可用槽位', () => {
-  // 2026-11-18 静态表按实测重写，旧名必须继续认，否则已有会话会 400
-  assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'main-auto')
+  // 2026-11-18 静态表按实测重写。下面这些名字现在都不在表里，
+  // 老会话里存的必须兜底到能用的槽位，否则会 400 无效模型id。
+  for (const dead of ['claude-sonnet-4-6', 'claude-opus-4-6', 'gpt-5.4-2026-03-05']) {
+    assert.equal(models.canonicalModelId(dead), 'main-auto', `${dead} 应当兜底到 main-auto`)
+  }
   assert.equal(
     models.canonicalModelId('deepseek-v4-1-flash-261017-antidowngrade'),
     'deepseek-v4-pro-external',
   )
-  assert.equal(models.canonicalModelId('deepseek-v4-flash-ga-260731'), 'hy3-preview-agent')
-  // 上游已下线（4130001 无效模型id）的槽位：老会话里存过这些名字
-  for (const dead of ['claude-sonnet-4-6', 'claude-opus-4-6', 'gpt-5.4-2026-03-05']) {
-    assert.equal(models.canonicalModelId(dead), 'main-auto', `${dead} 应当兜底到 main-auto`)
-  }
 })
 
 test('不可用模型名单', () => {
@@ -287,12 +288,12 @@ test('catalog 的槽位与模型 id 一一对应', async () => {
 
 test('实测覆盖：显示名跟随上游真实模型', () => {
   const rows = catalog.resolveSlots(
-    { 'deepseek-v4-pro-external': { served: 'deepseek-v4.1-flash-external' } },
+    { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261018' } },
     {},
   )
   const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
-  assert.equal(anti.name, 'deepseek-v4.1-flash-external', '应当用实测值')
-  assert.equal(anti.declared, 'deepseek-v4.1-flash-external', '静态表已按实测重写')
+  assert.equal(anti.name, 'deepseek-v4-1-flash-261018', '应当用实测值')
+  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017', '没实测时是静态表里的真名')
   assert.equal(anti.observed, true)
 
   const main = rows.find((r) => r.slot === 'main-auto')

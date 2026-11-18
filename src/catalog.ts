@@ -36,25 +36,29 @@ const DEFAULT_OUTPUT = 32_000
 /**
  * 静态模型表。
  *
- * ⚠ 2026-11-18 全表按实测重写。上一版的名字和实际模型大面积对不上
- *   （`deepseek-v4-pro-external` 实际跑 flash、`hy3-preview-agent` 实际跑
- *   deepseek），界面上等于在误导用户。
+ * ⚠ 2026-11-18 按实测重写。名字一律取**响应体里的 `model` 字段**
+ *   （那是真实模型名）；响应头的 `marvis-actual-model` 是腾讯内部的
+ *   槽位代号（如 `deepseek-v4.1-flash-external`），不能拿来当显示名。
  *
- * 实测方法：直接打 `/v1/chat/completions`，读响应头
- *   `marvis-routed-model` > `marvis-actual-model`（body 里的 `model`
- *   从 2026-11-18 起恒为 `default`，不可用）。
+ * 实测结果（`body` / `marvis-actual-model` / `marvis-routed-model`）：
+ *
+ *   main-auto                 default                       / server:289638
+ *                             / 路由到 qwen-finetune-Dpo-1020
+ *   deepseek-v4-pro-external  deepseek-v4-1-flash-261017    / deepseek-v4.1-flash-external
+ *   hy3-preview-agent         deepseek-v4-flash-ga-260731   / deepseek-v4-flash-volcengine
+ *   hy3-preview-agent-real    hy3                           / hy3
+ *   hunyuan-turbos-vision     HY-Vision-2.0-instruct        / 同名
+ *   hy4                       hy4                           / hy4
  *
  * 其他约束：
  *  - 上下文窗口按 1M 声明：实测 `main-auto` 发 190,511 tokens 仍返回 200。
- *  - `file-auto` / `computer-auto` / `browser-auto` / `app-auto` 实测全部
- *    路由到同一个快照，列出来只会在选择器里重复，所以只留 `main-auto`。
  *  - 已下线（回 `4130001 无效模型id`）的槽位不再列表：`claude-sonnet-4-6`、
- *    `claude-opus-4-6`、`gpt-5.4`。留着只会让用户选到必然 400 的项。
+ *    `claude-opus-4-6`、`gpt-5.4`。
  */
 const TABLE: readonly MarvisSlot[] = [
   {
-    // 智能路由：服务端按任务难度挑模型。当前实测稳定落在 qwen-finetune-Dpo-1020，
-    // 但这是**服务端行为**，名字保留成「智能路由」而不是某个具体模型名。
+    // 智能路由：服务端按任务难度挑模型。实测被路由到 qwen-finetune-Dpo-1020，
+    // 但那是服务端行为，写死成 qwen 会在下次改路由时又误导 —— 保留语义名。
     slot: 'main-auto',
     name: 'Marvis 智能路由',
     contextWindow: 1_000_000,
@@ -64,7 +68,7 @@ const TABLE: readonly MarvisSlot[] = [
   },
   {
     slot: 'deepseek-v4-pro-external',
-    name: 'deepseek-v4.1-flash-external',
+    name: 'deepseek-v4-1-flash-261017',
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: true,
@@ -72,7 +76,7 @@ const TABLE: readonly MarvisSlot[] = [
   },
   {
     slot: 'hy3-preview-agent',
-    name: 'deepseek-v4-flash-volcengine',
+    name: 'deepseek-v4-flash-ga-260731',
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: false,
@@ -95,9 +99,9 @@ const TABLE: readonly MarvisSlot[] = [
     efforts: [],
   },
   {
-    // `common-config.json` 的 `model_show_desc` 里写着「Hy4、Deepseek V4.1 flash」，
-    // 之前漏了这条。实测 `hy4` 与 `hy4-preview` 是同一个槽位（都回 actual=hy4）；
-    // reasoning_effort 的 low / high / max 三档都接受，响应里有 reasoning_content。
+    // `common-config.json` 的 `model_show_desc` 里写着「Hy4、Deepseek V4.1 flash」。
+    // 实测 `hy4` 与 `hy4-preview` 是同一个槽位（都回 actual=hy4）；
+    // reasoning_effort 的 low / high / max 三档都接受。
     slot: 'hy4',
     name: 'hy4',
     contextWindow: 1_000_000,
