@@ -9,6 +9,7 @@
 """
 
 import ctypes
+import glob
 import json
 import os
 import sys
@@ -17,6 +18,39 @@ dll_dir = sys.argv[1] if len(sys.argv) > 1 else ""
 if not dll_dir or not os.path.isdir(dll_dir):
     print(json.dumps({"error": "bad dll dir"}), flush=True)
     sys.exit(1)
+
+
+def trim_wal() -> None:
+    """
+    清掉 Qimei SDK 的 SQLite 预写日志（WAL）。
+
+    为什么需要（2026-11-18 实测）：
+      beacon_init 每启动一次就往 `%APPDATA%\\Tencent\\Marvis\\db\\bc_*.db-wal`
+      追加一条 `bugreport_app_launch` 事件。只要本进程还持有数据库句柄，
+      WAL 就不会被 checkpoint 回主库，文件一直涨（实测 245 条 / 1.7MB）。
+
+    所以只在**退出时**清理：那时 beacon_shutdown 已经放掉句柄，文件才删得掉。
+    启动时也试一次，处理「上次 DSH 被强杀、留下残留」的情况。
+
+    ⚠ 安全性：设备指纹（qimei36）与 guid 存在**主库** `bc_*.db` 里，
+       WAL 只是还没合并的上报事件。删 WAL 不会改变设备身份 —— 实测删前删后
+       `beacon_get_qimei()` 返回同一个值。
+
+    失败一律忽略：这点磁盘不值得让插件起不来。
+    """
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return
+    pattern = os.path.join(appdata, "Tencent", "Marvis", "db", "bc_*.db-wal")
+    for path in glob.glob(pattern):
+        try:
+            os.remove(path)
+        except OSError:
+            # 被占用（本进程或别的进程还开着）：跳过
+            pass
+
+
+trim_wal()
 
 os.add_dll_directory(dll_dir)
 lib = ctypes.WinDLL(os.path.join(dll_dir, "beacon_wrapper.dll"))
@@ -61,3 +95,6 @@ try:
     lib.beacon_shutdown()
 except Exception:
     pass
+
+# shutdown 之后再删：此时句柄已释放，WAL 才删得掉
+trim_wal()
