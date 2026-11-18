@@ -25,7 +25,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -322,24 +322,92 @@ class UskeyProvider {
     }
   }
 
-  close(): void {
+  /**
+   * 关掉 provider 并清理 Qimei 的 WAL。
+   *
+   * ⚠ 不能直接 kill()：Python 侧要靠「stdin EOF → 退出循环 → beacon_shutdown
+   *   → 删 WAL」这条路径清理。kill 掉的话它来不及跑，WAL 会一直留着
+   *   （实测重启后 2,006,472 字节纹丝不动）。
+   *
+   * 所以：先 end() stdin 让它自己退，超时才 kill，最后不管怎么退，
+   * 都在 Node 侧再删一次 WAL 兜底。
+   */
+  async close(): Promise<void> {
     const child = this.#child
     this.#child = undefined
-    try {
-      child?.stdin.end()
-      child?.kill()
-    } catch {
-      // 已经退出
+    this.#ready = false
+    if (child !== undefined) {
+      const exited = new Promise<void>((resolve) => {
+        child.once('exit', () => resolve())
+        // 进程可能已经死了，再兜一次
+        if (child.exitCode !== null) resolve()
+      })
+      try {
+        child.stdin.end()
+      } catch {
+        // stdin 已关
+      }
+      const timedOut = await Promise.race([
+        exited.then(() => false),
+        new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
+      ])
+      if (timedOut) {
+        try {
+          child.kill()
+        } catch {
+          // 已退出
+        }
+        // 给 kill 一点时间让句柄释放
+        await new Promise((r) => setTimeout(r, 300))
+      }
     }
+    trimQimeiWal()
+  }
+}
+
+/**
+ * 删掉 Qimei SDK 的 SQLite 预写日志。
+ *
+ * 为什么：`beacon_init` 每启动一次就往
+ * `%APPDATA%\Tencent\Marvis\db\bc_*.db-wal` 追加一条 `bugreport_app_launch`
+ * 事件，而 provider 常驻期间一直持有句柄，WAL 无法 checkpoint（实测 245 条 /
+ * 1.7MB）。只有在 provider 进程真正退出后才删得掉。
+ *
+ * ⚠ 设备指纹（qimei36）与 guid 存在**主库** `bc-*.db` 里，WAL 只是尚未合并的
+ *   上报事件。实测删前删后 `beacon_get_qimei()` 返回同一个值，不影响设备身份。
+ *
+ * 失败一律忽略：这点磁盘不值得让插件报错。
+ */
+function trimQimeiWal(): void {
+  if (process.platform !== 'win32') return
+  const appData = process.env.APPDATA
+  if (appData === undefined || appData === '') return
+  const dir = join(appData, 'Tencent', 'Marvis', 'db')
+  try {
+    for (const entry of readdirSync(dir)) {
+      if (!entry.endsWith('.db-wal')) continue
+      try {
+        rmSync(join(dir, entry), { force: true })
+      } catch {
+        // 还被占用：留着，下次退出再试
+      }
+    }
+  } catch {
+    // 目录不存在（没装过客户端也没跑过）：正常
   }
 }
 
 /** 全局单例（跨请求复用同一个 Python 进程） */
 export const uskeyProvider = new UskeyProvider()
 
-/** 关掉常驻 provider（插件卸载时调用，避免孤儿进程） */
-export function closeUskeyProvider(): void {
-  uskeyProvider.close()
+/**
+ * 关掉常驻 provider（插件卸载时调用，避免孤儿进程）。
+ *
+ * 返回 Promise：内部要等进程退出、再删 WAL，调用方不必等它完成
+ * （插件 dispose 是同步的，`void` 掉即可）。
+ */
+export function closeUskeyProvider(): Promise<void> {
+  return uskeyProvider.close()
 }
 
 /**

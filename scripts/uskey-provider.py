@@ -29,8 +29,10 @@ def trim_wal() -> None:
       追加一条 `bugreport_app_launch` 事件。只要本进程还持有数据库句柄，
       WAL 就不会被 checkpoint 回主库，文件一直涨（实测 245 条 / 1.7MB）。
 
-    所以只在**退出时**清理：那时 beacon_shutdown 已经放掉句柄，文件才删得掉。
-    启动时也试一次，处理「上次 DSH 被强杀、留下残留」的情况。
+    ⚠ 这条路径**不可靠**：插件关闭时会先 end stdin 等本进程自己退，但
+       Windows 上 beacon_shutdown 之后句柄有时仍被释放不掉，退出瞬间删不掉。
+       真正兜底的是 Node 侧 `uskey.ts` 的 `trimQimeiWal()`（进程退干净后再删）。
+       这里保留，覆盖「本进程被正常 EOF 关闭」这个最常见情况。
 
     ⚠ 安全性：设备指纹（qimei36）与 guid 存在**主库** `bc_*.db` 里，
        WAL 只是还没合并的上报事件。删 WAL 不会改变设备身份 —— 实测删前删后

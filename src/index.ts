@@ -271,7 +271,8 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
       void shim.close().catch(() => {})
       // uskey provider 是懒启动的常驻 Python 进程，插件卸载时必须收掉，
       // 否则它会变成孤儿进程一直挂在后台等 stdin。
-      closeUskeyProvider()
+      // 内部要等进程退出再删 Qimei 的 WAL，所以是异步的；这里不等它。
+      void closeUskeyProvider()
     })
 
     ctx.logger.info(`dsh-marvis-connect: shim 已启动 ${shim.baseUrl()}（未登录时请到设置 → 插件 → Marvis 登录）`)
