@@ -312,6 +312,11 @@ class UskeyProvider {
 /** 全局单例（跨请求复用同一个 Python 进程） */
 export const uskeyProvider = new UskeyProvider()
 
+/** 关掉常驻 provider（插件卸载时调用，避免孤儿进程） */
+export function closeUskeyProvider(): void {
+  uskeyProvider.close()
+}
+
 /**
  * 调 `beacon_wrapper.dll` 现算 uskey 与 qimei36。
  *

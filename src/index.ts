@@ -49,6 +49,7 @@ import { ObservedStore } from './observed.ts'
 import { registerMarvisRoutes } from './web.ts'
 import { createMarvisAdapter, MARVIS_PROVIDER, type MarvisAdapter } from './adapter.ts'
 import { createMarvisShim, type FirstLineMode } from './shim.ts'
+import { closeUskeyProvider } from './uskey.ts'
 import { FALLBACK_FIRST_LINE } from './normalize.ts'
 import { refreshAccount, needsRefresh } from './refresh.ts'
 import type { MarvisAccount } from './protocol.ts'
@@ -268,6 +269,9 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
 
     ctx.effect(() => () => {
       void shim.close().catch(() => {})
+      // uskey provider 是懒启动的常驻 Python 进程，插件卸载时必须收掉，
+      // 否则它会变成孤儿进程一直挂在后台等 stdin。
+      closeUskeyProvider()
     })
 
     ctx.logger.info(`dsh-marvis-connect: shim 已启动 ${shim.baseUrl()}（未登录时请到设置 → 插件 → Marvis 登录）`)
