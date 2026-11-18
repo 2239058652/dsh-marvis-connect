@@ -10,7 +10,6 @@ const STYLE_ID = 'dsh-marvis-connect-badge-styles'
 
 export const CSS = {
   root: 'mvx-badge-root',
-  modelLabel: 'mvx-model-label',
   icon: 'mvx-icon',
   button: 'mvx-badge-button',
   buttonOpen: 'mvx-badge-button-open',
@@ -32,14 +31,6 @@ export const CSS = {
 
 const RULES = `
 .mvx-badge-root { position: relative; display: inline-flex; align-items: center; gap: 6px; }
-.mvx-model-label {
-  padding: 0;
-  font-size: 11px; line-height: 1.4; white-space: nowrap;
-  color: var(--dsw-alias-state-success-primary, #22c55e);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  max-width: 260px; overflow: hidden; text-overflow: ellipsis;
-  opacity: .85;
-}
 .mvx-icon {
   width: 16px; height: 16px; display: block; flex: none; box-sizing: border-box;
   padding: 1px; border-radius: 50%;
