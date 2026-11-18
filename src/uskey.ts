@@ -130,8 +130,14 @@ export interface UskeyResult {
 class UskeyProvider {
   #child: ChildProcessWithoutNullStreams | undefined
   #nativeDir: NativeDir | undefined
-  #queue: { resolve: (v: UskeyResult | undefined) => void; timer: NodeJS.Timeout }[] = []
+  #queue: {
+    busInfo: string
+    resolve: (v: UskeyResult | undefined) => void
+    timer: NodeJS.Timeout
+  }[] = []
   #buf = ''
+  /** provider 是否已打印 ready */
+  #ready = false
   /** 最近一次失败原因，给上层记日志 */
   lastError: string | undefined
 
@@ -175,6 +181,7 @@ class UskeyProvider {
         })
         child.on('exit', () => {
           this.#child = undefined
+          this.#ready = false
           this.#failAll()
         })
         return child
@@ -205,7 +212,10 @@ class UskeyProvider {
     } catch {
       return
     }
-    if (parsed.ready === true) return
+    if (parsed.ready === true) {
+      this.#ready = true
+      return
+    }
     const resolve = this.#pending
     this.#pending = undefined
     if (resolve === undefined) return
@@ -236,47 +246,55 @@ class UskeyProvider {
     if (this.#child === undefined) {
       this.#child = this.#spawn()
       if (this.#child === undefined) return undefined
-      // 等 provider 打印 ready（最多 8s）
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 3000)
-        this.#child!.stdout.once('data', () => {
-          clearTimeout(timer)
-          resolve()
-        })
-      })
+      // 等 provider 打印 ready —— 用标志位 + 轮询，别用 stdout.once('data')：
+      // 那样会和 #onData 争抢同一批数据，把首批响应吃掉。
+      const deadline = Date.now() + 8000
+      while (!this.#ready && Date.now() < deadline && this.#child !== undefined) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      if (!this.#ready) return undefined
     }
     const child = this.#child
     if (child === undefined) return undefined
 
     return await new Promise<UskeyResult | undefined>((resolve) => {
       if (this.#pending !== undefined) {
-        // 已有请求在等：串行化，直接排队（provider 是逐行处理的）
-        this.#queue.push({ resolve, timer: setTimeout(() => resolve(undefined), timeoutMs) })
+        // provider 是逐行处理的：前一个还在等就排队，记住各自的 busInfo
+        this.#queue.push({ busInfo, resolve, timer: setTimeout(() => resolve(undefined), timeoutMs) })
         return
       }
-      const timer = setTimeout(() => {
-        this.#pending = undefined
-        resolve(undefined)
-      }, timeoutMs)
-      this.#pending = (v) => {
-        clearTimeout(timer)
-        resolve(v)
-        // 唤醒下一个排队者
-        const next = this.#queue.shift()
-        if (next !== undefined) {
-          clearTimeout(next.timer)
-          void this.generate(busInfo, timeoutMs).then(next.resolve)
-        }
-      }
-      try {
-        child.stdin.write(`${JSON.stringify({ bus_info: busInfo })}\n`)
-      } catch (err) {
-        this.lastError = String((err as Error)?.message ?? err)
-        this.#pending = undefined
-        clearTimeout(timer)
-        resolve(undefined)
-      }
+      this.#send(child, busInfo, timeoutMs, resolve)
     })
+  }
+
+  /** 真正写一行给 provider 并等回复（调用前保证没有 pending） */
+  #send(
+    child: ChildProcessWithoutNullStreams,
+    busInfo: string,
+    timeoutMs: number,
+    resolve: (v: UskeyResult | undefined) => void,
+  ): void {
+    const timer = setTimeout(() => {
+      this.#pending = undefined
+      resolve(undefined)
+    }, timeoutMs)
+    this.#pending = (v) => {
+      clearTimeout(timer)
+      resolve(v)
+      // 唤醒下一个排队者 —— 用它自己的 busInfo，不是当前这个
+      const next = this.#queue.shift()
+      if (next === undefined) return
+      clearTimeout(next.timer)
+      this.#send(child, next.busInfo, timeoutMs, next.resolve)
+    }
+    try {
+      child.stdin.write(`${JSON.stringify({ bus_info: busInfo })}\n`)
+    } catch (err) {
+      this.lastError = String((err as Error)?.message ?? err)
+      this.#pending = undefined
+      clearTimeout(timer)
+      resolve(undefined)
+    }
   }
 
   close(): void {
