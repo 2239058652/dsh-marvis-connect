@@ -15,7 +15,7 @@ import { authorizeUrl, extractCode, exchangeCode, stateOf, type LoginKind } from
 import { findBrowser, openIsolatedLogin } from './browser.ts'
 import type { MarvisAuthStore } from './auth.ts'
 import { fetchUserProfile, fetchWallet, nextResetAt } from './upstream.ts'
-import { resolveSlots, type MarvisSlot } from './catalog.ts'
+import { resolveSlots, type ResolvedSlot } from './catalog.ts'
 import type { ObservedStore } from './observed.ts'
 import type { MarvisAccount } from './protocol.ts'
 
@@ -78,9 +78,11 @@ function accountLabel(account: MarvisAccount): string {
   return name === '' ? '' : `${platformLabel(account.loginType)}·${name}`
 }
 
-function modelView(slot: MarvisSlot) {
+function modelView(slot: ResolvedSlot) {
   return {
-    id: slot.name,
+    // id 用静态声明名（与 adapter 的 model id 一致）；实测名放在 declared 之外的 name 上
+    id: slot.declared,
+    name: slot.name,
     slot: slot.slot,
     contextWindow: slot.contextWindow,
     maxTokens: slot.maxTokens,
@@ -134,7 +136,7 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
             declared: slot.declared,
             observed: slot.observed,
             unavailable: slot.failure === undefined ? undefined : slot.failure,
-            disabled: settings.blockedIds().includes(slot.name),
+            disabled: settings.blockedIds().includes(slot.declared),
           })),
           firstLine: settings.firstLine(),
         })

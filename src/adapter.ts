@@ -17,7 +17,7 @@ import { resolveImageAttachmentAccess, resolveRetryPolicy } from '@deepseek-ai/d
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import type { ResolvedPiAiProviderProfile } from '@deepseek-ai/dsh-llm-pi-ai'
-import { resolveSlots, type MarvisSlot } from './catalog.ts'
+import { resolveSlots, type ResolvedSlot } from './catalog.ts'
 import type { MarvisShim } from './shim.ts'
 import { STREAM_IDLE_TIMEOUT_MS } from './shim.ts'
 import type { ObservedStore } from './observed.ts'
@@ -75,12 +75,15 @@ export function thinkingFields(efforts: readonly string[]): {
   return { reasoning: true, thinkingLevelMap: map }
 }
 
-function toPiModel(slot: MarvisSlot, baseUrl: string): Model<Api> {
+function toPiModel(slot: ResolvedSlot, baseUrl: string): Model<Api> {
   const thinking = thinkingFields(slot.efforts)
   return {
-    // DSH 侧的 model id 用**真实模型名**：选择器上看到的就是实际在跑什么。
-    // 请求体里的槽位名由 shim 归一，pi-ai 不感知。
-    id: slot.name,
+    // ⚠ DSH 侧的 model id **必须**用静态声明名，不能跟实测名走。
+    //   上游会在同一槽位上随机改路由（实测 main-auto 20 次里 2 次回旧快照），
+    //   跟着实测改 id 会让：① 会话里存的 model id 失效（UNKNOWN_MODEL）；
+    //   ② disabledModels 按显示名匹配时把别的槽位误伤掉。
+    //   实测名只用在 name（选择器上给人看的那个）和徽标里。
+    id: slot.declared,
     name: slot.name,
     api: 'openai-completions',
     provider: MARVIS_PROVIDER,
@@ -99,10 +102,10 @@ function toPiModel(slot: MarvisSlot, baseUrl: string): Model<Api> {
 export interface MarvisAdapterOptions {
   shim: MarvisShim
   /**
-   * 从模型选择器里隐藏的模型 id（真实模型名）。
+   * 从选择器里隐藏的模型 id。
    *
-   * 每次 `buildModels()` 都现读 —— 卡片上勾掉一个，下一次 `invalidate()` 之后
-   * 选择器里就没有它了，不用重启。
+   * 匹配的是**静态声明名**（`declared`），不是实测名 —— 实测名会随上游路由变，
+   * 拿它做禁用清单会把「恰好同名」的另一个槽位一起藏掉。
    */
   disabledModels: () => readonly string[]
   /**
@@ -135,7 +138,7 @@ export function createMarvisAdapter(options: MarvisAdapterOptions): MarvisAdapte
    * 有实测就用实测的模型名；上游明确拒绝过（`4130001 无效模型id`）的槽位直接不出现在列表里 ——
    * 让用户选一个必然 400 的模型是没有意义的。
    */
-  const liveSlots = (): MarvisSlot[] => {
+  const liveSlots = (): ResolvedSlot[] => {
     const data = observed?.get() ?? { served: {}, failed: {} }
     return resolveSlots(data.served, data.failed).filter((s) => s.failure === undefined)
   }
@@ -144,8 +147,9 @@ export function createMarvisAdapter(options: MarvisAdapterOptions): MarvisAdapte
     // 官方 openai SDK 会在 baseURL 后拼 /chat/completions，所以这里带到 /v1
     const baseUrl = `${shim.baseUrl()}/v1`
     const blocked = new Set(disabledModels())
+    // 按静态声明名过滤：实测名会随上游路由漂，拿它匹配会误伤同名槽位
     return liveSlots()
-      .filter((slot) => !blocked.has(slot.name))
+      .filter((slot) => !blocked.has(slot.declared))
       .map((slot) => toPiModel(slot, baseUrl))
   }
 

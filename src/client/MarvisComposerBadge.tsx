@@ -35,7 +35,10 @@ interface StatusView {
   platform?: string
   expiresAt?: number
   models: {
+    /** DSH 侧 model id（静态声明名） */
     id: string
+    /** 上游实测到的真实模型名 */
+    name?: string
     slot: string
     contextWindow: number
     maxTokens: number
@@ -196,11 +199,10 @@ export function MarvisComposerBadge({
   /**
    * 徽标左侧那行字：**上游实测的真实模型名**。
    *
-   * 与右侧选择器可能同名（槽位声明名恰好等于真实名时），这时只显示一次名字、
-   * 不额外标注 —— 避免同一行出现两个一样的字符串。被服务端改过路由时
-   * 两者不同，标注出槽位，让用户知道「选的」和「跑的」不是同一个。
+   * `modelId` 是选择器里选的（静态声明名，永不漂移），`model.name` 是上游这次
+   * 实际返回的 —— 两者不同说明服务端改了路由，只显示实测名会让用户以为选错了模型。
    */
-  const served = modelId ?? ''
+  const served = model?.name ?? modelId ?? ''
   const label = served === '' ? 'Marvis' : served
   const labelTitle =
     served === '' || model === undefined
@@ -282,6 +284,9 @@ export function MarvisComposerBadge({
                         ? `槽位 ${modelId === undefined ? '-' : '未在上游实测到'}`
                         : `槽位 ${model.slot}`}
                     </div>
+                    {model?.name !== undefined && model.name !== model.id
+                      ? <div className={CSS.modelMeta}>上游实际返回 {model.name}</div>
+                      : null}
                     {model === undefined
                       ? null
                       : (
@@ -291,9 +296,6 @@ export function MarvisComposerBadge({
                           {model.reasoningEfforts.length > 0 ? ` · 推理 ${model.reasoningEfforts.join('/')}` : ''}
                         </div>
                       )}
-                    {model?.observed === false && model?.declared !== undefined
-                      ? <div className={CSS.modelMeta}>未实测，静态声明 {model.declared}</div>
-                      : null}
                   </div>
 
                   {signedIn ? null : <p className={CSS.hint}>未登录：到设置 → 插件 → Marvis 完成登录。</p>}

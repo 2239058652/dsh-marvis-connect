@@ -33,6 +33,7 @@
   },
   "files": [
     "lib",
+    "scripts/uskey-provider.py",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"

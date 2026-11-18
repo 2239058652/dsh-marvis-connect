@@ -15,6 +15,7 @@ import {
   CLIENT_VERSION,
   OS_VERSION,
   USKEY_BYTES,
+  USKEY_PREFIX,
 } from './constants.ts'
 
 /** 一个已登录的 Marvis 账号（模型请求要的就是这四件套） */
@@ -39,9 +40,12 @@ export interface MarvisAccount extends Credentials {
  *
  * ⚠ 每次请求都必须重新生成 —— 上游只校验「每请求唯一」。
  *   这是本地调用，毫秒级，不联网。
+ *
+ * ⚠ 前缀是真实客户端的固定值（`CsDVDCER`），后面跟随机字节：
+ *   内容仍然每请求不同，但整体形态与 Qimei SDK 生成的一致。
  */
 export function localUskey(): string {
-  return randomBytes(USKEY_BYTES).toString('base64')
+  return USKEY_PREFIX + randomBytes(USKEY_BYTES).toString('base64')
 }
 
 /**
@@ -49,31 +53,68 @@ export function localUskey(): string {
  *
  * 字段照抄 Marvis agent 的 `build_llm_auth_headers`。
  * ⚠ 序列化不能有空格：服务端按原文字符串校验。
- * ⚠ `qimei36` 要求与设备一致，拿不到真值就**整条字段不发**，不要用占位值冒充。
+ * ⚠ 2026-11-18 实测：`qimei36` / `clientPlatform` / `clientPlatformVersion` 三项
+ *   真实客户端都会发，配合真 uskey 才能过风控（见 `uskey.ts`）。
  */
-export function marvisExt(acct: Pick<Credentials, 'guid'>): string {
-  return JSON.stringify({
+export function marvisExt(
+  acct: Pick<Credentials, 'guid'>,
+  extra: {
+    qimei36?: string
+    uskey?: string
+    nonce?: string
+    reqScene?: number
+    clientPlatform?: string
+    clientPlatformVersion?: string
+  } = {},
+): string {
+  const base: Record<string, unknown> = {
     osVersion: OS_VERSION,
     guid: acct.guid,
-    uskey: localUskey(),
-    nonce: randomUUID(),
-    reqScene: 1,
+    uskey: extra.uskey ?? localUskey(),
+    nonce: extra.nonce ?? randomUUID(),
+    reqScene: extra.reqScene ?? 1,
     taskType: 'user',
     clientVersion: CLIENT_VERSION,
     isIoa: false,
-  })
+  }
+  // qimei36 必须排在最前（客户端就是那个顺序），且只有拿到真值才发
+  const out: Record<string, unknown> = {}
+  if (extra.qimei36 !== undefined && extra.qimei36 !== '') out.qimei36 = extra.qimei36
+  Object.assign(out, base)
+  if (extra.clientPlatform !== undefined) out.clientPlatform = extra.clientPlatform
+  if (extra.clientPlatformVersion !== undefined) out.clientPlatformVersion = extra.clientPlatformVersion
+  return JSON.stringify(out)
 }
 
 /**
  * 模型网关的完整请求头。
  *
  * 不要复用 `businessHeaders()`：`Ual-Access-*` 签名头会让 WAF 直接 400。
+ *
+ * ⚠ 2026-11-18 实测：`login-type` 真实客户端发的是 **`6`**（旧版发的是 `1`）。
+ *   `ual-access-requestid` / `marvis-conversation-id` / `marvis-response-id` /
+ *   `marvis-scene` / `marvis-agenttag` 五项必须与 uskey 的 `bus_info` 一致。
  */
 export function llmHeaders(
-  acct: Credentials,
-  opts: { agentTag?: string; conversationId?: string; responseId?: string; scene?: string } = {},
+  acct: Credentials & { loginType?: string },
+  opts: {
+    agentTag?: string
+    conversationId?: string
+    responseId?: string
+    scene?: string
+    requestId?: string
+    ext?: {
+      qimei36?: string
+      uskey?: string
+      nonce?: string
+      reqScene?: number
+      clientPlatform?: string
+      clientPlatformVersion?: string
+    }
+  } = {},
 ): Record<string, string> {
-  return {
+  const requestId = opts.requestId ?? opts.responseId ?? ''
+  const headers: Record<string, string> = {
     Accept: 'application/json',
     'Content-Type': 'application/json',
     'User-Agent': CLIENT_UA,
@@ -85,19 +126,29 @@ export function llmHeaders(
     'X-Stainless-Runtime-Version': '3.11.9',
     'X-Stainless-Async': 'async:asyncio',
     'X-Stainless-Raw-Response': 'true',
+    'X-Stainless-Retry-Count': '0',
+    'X-Stainless-Read-Timeout': '600.0',
     Authorization: 'Bearer placeholder',
     'Ual-Access-Openid': acct.openid,
     'Ual-Access-Access-Token': acct.accessToken,
-    'Ual-Access-Login-Type': acct.loginType,
+    // 真实客户端发 6；旧实现发 1，实测两者都能过（鉴权之后才查风控）
+    'Ual-Access-Login-Type': acct.loginType ?? '6',
     'Ual-Access-Guid': acct.guid,
-    'Marvis-AgentTag': opts.agentTag ?? 'auto_discovery',
+    'Marvis-AgentTag': opts.agentTag ?? 'main',
     'Marvis-Conversation-ID': opts.conversationId ?? '',
     'Marvis-Response-ID': opts.responseId ?? '',
-    'Marvis-Scene': opts.scene ?? 'preload_summary',
+    'Marvis-Scene': opts.scene ?? 'agent_chat',
     'Marvis-Protocol-Version': '1000',
     'X-Device-GUID': acct.guid,
-    'Ual-Access-MarvisExt': marvisExt(acct),
+    'Ual-Access-MarvisExt': marvisExt(acct, {
+      ...(opts.ext ?? {}),
+      ...(opts.ext?.reqScene === undefined && opts.scene !== undefined
+        ? { reqScene: opts.scene === 'agent_chat' ? 0 : 1 }
+        : {}),
+    }),
   }
+  if (requestId !== '') headers['Ual-Access-Requestid'] = requestId
+  return headers
 }
 
 /**

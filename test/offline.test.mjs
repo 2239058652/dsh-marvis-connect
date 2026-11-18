@@ -11,6 +11,7 @@ const models = await import('../src/models.ts')
 const catalog = await import('../src/catalog.ts')
 const login = await import('../src/login.ts')
 const device = await import('../src/device.ts')
+const uskey = await import('../src/uskey.ts')
 
 const cases = []
 const test = (name, fn) => cases.push({ name, fn })
@@ -111,11 +112,14 @@ test('签名是 md5(query+timestamp+accessKey+nonce)', async () => {
   assert.notEqual(sig, protocol.ualSignature('{}', '1700000000001', '1234'))
 })
 
-test('每次生成的 uskey 都不同且长度固定', async () => {
+test('每次生成的 uskey 都不同且带真实前缀', async () => {
   const a = protocol.localUskey()
   const b = protocol.localUskey()
   assert.notEqual(a, b, 'uskey 必须每请求唯一')
-  assert.equal(Buffer.from(a, 'base64').length, 376)
+  // 真实客户端的 uskey 固定以这个前缀开头（Windows）
+  assert.ok(a.startsWith('CsDVDCER'), 'uskey 应带 CsDVDCER 前缀')
+  // 前缀之后是 376 字节的随机内容的 base64
+  assert.equal(Buffer.from(a.slice('CsDVDCER'.length), 'base64').length, 376)
 })
 
 test('MarvisExt 是紧凑 JSON 且每次 uskey 不同', async () => {
@@ -206,11 +210,50 @@ test('302 + Cookie → 账号形状', async () => {
   assert.equal(login.accountFromCookies(new Map([['accesstoken', 'x']])), null)
 })
 
-test('设备 guid 稳定且是 32 位 hex', async () => {
-  const a = device.derivedDeviceGuid()
-  const b = device.derivedDeviceGuid()
-  assert.equal(a, b, '同一台机器必须恒定')
+test('设备 guid 由 salt 决定，同 salt 恒定', async () => {
+  const a = device.derivedDeviceGuid('salt-a')
+  const b = device.derivedDeviceGuid('salt-a')
+  assert.equal(a, b, '同一 salt 必须恒定')
   assert.match(a, /^[0-9a-f]{32}$/)
+  // 换 salt 必须换 guid —— 被上游标注后靠这个换身份
+  assert.notEqual(device.derivedDeviceGuid('salt-b'), a)
+})
+
+test('bus_info 是 k=v&k=v 且键序固定', async () => {
+  const bi = uskey.buildBusInfo(
+    {
+      model: 'main-auto',
+      originOpenID: 'oAN1xyz',
+      agentTag: 'main',
+      conversationId: 'conv_abc',
+      responseId: 'resp_def',
+      scene: 'agent_chat',
+    },
+    'nonce-123',
+  )
+  assert.equal(
+    bi,
+    'marvisAgentTag=main&marvisConversationID=conv_abc&marvisResponseID=resp_def' +
+      '&marvisScene=agent_chat&model=main-auto&nonce=nonce-123&originOpenID=oAN1xyz',
+  )
+  // 必须是查询串而不是 JSON（上游按这个形态解析）
+  assert.equal(bi.includes('{'), false)
+})
+
+test('bus_info 默认值：agentTag=main / scene=agent_chat', async () => {
+  const bi = uskey.buildBusInfo({ model: 'main-auto', originOpenID: 'oX' }, 'n1')
+  assert.ok(bi.includes('marvisAgentTag=main'))
+  assert.ok(bi.includes('marvisScene=agent_chat'))
+  // originOpenID 为空会被风控拦 —— 这里只验证它被原样写进去
+  assert.ok(bi.endsWith('originOpenID=oX'))
+})
+
+test('conv / resp id 形态正确且每次不同', async () => {
+  const c1 = uskey.newMarvisId('conv')
+  const c2 = uskey.newMarvisId('conv')
+  assert.match(c1, /^conv_[0-9a-f]{32}$/)
+  assert.match(uskey.newMarvisId('resp'), /^resp_[0-9a-f]{32}$/)
+  assert.notEqual(c1, c2)
 })
 
 test('catalog 的槽位与模型 id 一一对应', async () => {
@@ -249,6 +292,23 @@ test('实测失败：被上游拒绝的槽位带出错误码', () => {
   const claude = rows.find((r) => r.slot === 'claude-sonnet-4-6')
   assert.equal(claude.failure?.code, '4130001')
   assert.equal(claude.observed, false)
+})
+
+test('model id 用声明名，不随上游路由漂移', () => {
+  // 同一个槽位，上游这次返回旧快照
+  const rows = catalog.resolveSlots({ 'main-auto': { served: 'deepseek-v4-flash-ga-260731' } }, {})
+  const main = rows.find((r) => r.slot === 'main-auto')
+  // 声明名（= DSH 侧 model id）必须稳定；实测名只出现在 name 上
+  assert.equal(main.declared, 'deepseek-v4-1-flash-261017')
+  assert.equal(main.name, 'deepseek-v4-flash-ga-260731')
+
+  // disabledModels 按声明名匹配时，不会误伤 main-auto
+  const blocked = new Set(['deepseek-v4-flash-ga-260731'])
+  const visible = rows.filter((r) => !blocked.has(r.declared))
+  assert.ok(
+    visible.some((r) => r.declared === 'deepseek-v4-1-flash-261017'),
+    'main-auto 不该被另一个槽位的同实测名藏掉',
+  )
 })
 
 // ── 运行器 ──────────────────────────────────────────────────────

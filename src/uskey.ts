@@ -1,0 +1,305 @@
+/**
+ * uskey / qimei36 生成器 —— 调用 Marvis 自带的 `beacon_wrapper.dll`。
+ *
+ * 为什么需要它（2026-11-18 实测）：
+ *   上游 `/v1/chat/completions` 从 11-17 16:42 起加了准入校验，**随机 uskey 一律 403
+ *   （4100404）**。逐变量隔离后的结论：
+ *
+ *     · 请求体内容无关（末尾加空格仍 200）
+ *     · 只换 uskey → 403；只换 nonce → 403（两者必须成对）
+ *     · beacon 现算 uskey **且 `bus_info` 的 `originOpenID` 填真实 openid** → 200
+ *     · 全新会话连发 5 次全 200（不是窗口期巧合）
+ *     · `originOpenID` 留空串 → 403（这一项是整条链路的关键）
+ *
+ *   `bus_info` 必须是 `k=v&k=v` 查询串（不是 JSON），键序照抄客户端字节码：
+ *     marvisAgentTag, marvisConversationID, marvisResponseID, marvisScene,
+ *     model, nonce, originOpenID
+ *
+ * 实现方式：拉起一个常驻 Python 子进程（`scripts/uskey-provider.py`）持有 DLL 句柄，
+ * 逐行收发 JSON。为什么不用 Node 直接调：Node 没有内置 FFI，而 Marvis 客户端
+ * 本身依赖 Python，装了客户端的机器一定有可用的解释器。
+ *
+ * ⚠ 找不到 DLL / Python 时静默退回随机 uskey —— 行为与旧版本一致，不会让插件崩掉。
+ *
+ * @module dsh-marvis-connect/uskey
+ */
+
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, readdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/** 候选安装根（按优先级） */
+const INSTALL_ROOTS = [
+  'C:\\Program Files\\Tencent\\Marvis',
+  'C:\\Program Files (x86)\\Tencent\\Marvis',
+]
+
+/** `UskeyConfig.busiid` 的默认值（pyd 字节码里的字面量） */
+export const USKEY_BUSIID = '7800255'
+
+/** python 解释器候选（按优先级） */
+const PYTHON_CANDIDATES = ['python', 'python3', 'py']
+
+/** 一个可用的 native 目录 */
+export interface NativeDir {
+  /** `win32-native` 目录绝对路径 */
+  dir: string
+  /** Marvis 版本号（目录名） */
+  version: string
+}
+
+/**
+ * 找一个含 `beacon_wrapper.dll` 的 `win32-native` 目录。
+ *
+ * 目录结构：`<root>\Application\<version>\win32-native\beacon_wrapper.dll`
+ * 多个版本时取版本号最大的。腾讯用定宽数字分段，字符串比较即可。
+ */
+export function findNativeDir(): NativeDir | undefined {
+  if (process.platform !== 'win32') return undefined
+  for (const root of INSTALL_ROOTS) {
+    const appDir = join(root, 'Application')
+    if (!existsSync(appDir)) continue
+    let best: NativeDir | undefined
+    try {
+      for (const entry of readdirSync(appDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const native = join(appDir, entry.name, 'win32-native')
+        if (!existsSync(join(native, 'beacon_wrapper.dll'))) continue
+        if (best === undefined || entry.name > best.version) {
+          best = { dir: native, version: entry.name }
+        }
+      }
+    } catch {
+      // 目录不可读：当作没装
+    }
+    if (best !== undefined) return best
+  }
+  return undefined
+}
+
+/** 一次 uskey 生成所需的上下文（对应 pyd 里的 `UskeyRequestContext`） */
+export interface UskeyContext {
+  /** 请求体里的 `model`（槽位名） */
+  model: string
+  /** 上游 openid —— **必须填真实值**，空串会被风控拦 */
+  originOpenID: string
+  /** Marvis 的 agent 标签：主对话是 `main` */
+  agentTag?: string
+  /** 会话 id；没有就现造一个 `conv_<32hex>` */
+  conversationId?: string
+  /** 响应 id；没有就现造一个 `resp_<32hex>` */
+  responseId?: string
+  /** 场景：主对话 `agent_chat` */
+  scene?: string
+}
+
+/** bus_info 的键序 —— 照抄 `ai_agent/services/client_env/uskey.py` 的字节码 */
+export function buildBusInfo(ctx: UskeyContext, nonce: string): string {
+  const pairs: [string, string][] = [
+    ['marvisAgentTag', ctx.agentTag ?? 'main'],
+    ['marvisConversationID', ctx.conversationId ?? ''],
+    ['marvisResponseID', ctx.responseId ?? ''],
+    ['marvisScene', ctx.scene ?? 'agent_chat'],
+    ['model', ctx.model],
+    ['nonce', nonce],
+    ['originOpenID', ctx.originOpenID],
+  ]
+  return pairs.map(([k, v]) => `${k}=${v}`).join('&')
+}
+
+/** 生成 `conv_` / `resp_` 形态的 id（32 位 hex） */
+export function newMarvisId(prefix: 'conv' | 'resp'): string {
+  let hex = ''
+  for (let i = 0; i < 32; i += 1) hex += '0123456789abcdef'[Math.floor(Math.random() * 16)]
+  return `${prefix}_${hex}`
+}
+
+/** 一次生成结果 */
+export interface UskeyResult {
+  uskey: string
+  qimei36: string
+}
+
+/**
+ * 常驻 provider（懒启动，进程挂掉下次调用自动重启）。
+ *
+ * 为什么常驻：单次 `python -c` 要 500ms+（解释器 + DLL 加载），
+ * 常驻后一次请求只要几毫秒。
+ */
+class UskeyProvider {
+  #child: ChildProcessWithoutNullStreams | undefined
+  #nativeDir: NativeDir | undefined
+  #queue: { resolve: (v: UskeyResult | undefined) => void; timer: NodeJS.Timeout }[] = []
+  #buf = ''
+  /** 最近一次失败原因，给上层记日志 */
+  lastError: string | undefined
+
+  attach(nativeDir: NativeDir): void {
+    this.#nativeDir = nativeDir
+  }
+
+  #scriptPath(): string {
+    // 编译产物在 lib/，脚本在 scripts/（与 package.json 同级）
+    const here = dirname(fileURLToPath(import.meta.url))
+    const candidates = [
+      join(here, '..', 'scripts', 'uskey-provider.py'),
+      join(here, 'scripts', 'uskey-provider.py'),
+    ]
+    return candidates.find((p) => existsSync(p)) ?? candidates[0]
+  }
+
+  #spawn(): ChildProcessWithoutNullStreams | undefined {
+    const nav = this.#nativeDir
+    if (nav === undefined) return undefined
+    const script = this.#scriptPath()
+    if (!existsSync(script)) {
+      this.lastError = `找不到 provider 脚本：${script}`
+      return undefined
+    }
+    for (const py of PYTHON_CANDIDATES) {
+      try {
+        const child = spawn(py, ['-u', script, nav.dir], {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        child.stdout.setEncoding('utf8')
+        child.stderr.setEncoding('utf8')
+        child.stdout.on('data', (chunk: string) => this.#onData(chunk))
+        child.stderr.on('data', (chunk: string) => {
+          this.lastError = chunk.slice(0, 300)
+        })
+        child.on('error', (err) => {
+          this.lastError = String(err.message)
+          this.#failAll()
+        })
+        child.on('exit', () => {
+          this.#child = undefined
+          this.#failAll()
+        })
+        return child
+      } catch (err) {
+        this.lastError = String((err as Error)?.message ?? err)
+      }
+    }
+    return undefined
+  }
+
+  #onData(chunk: string): void {
+    this.#buf += chunk
+    let idx = this.#buf.indexOf('\n')
+    while (idx >= 0) {
+      const line = this.#buf.slice(0, idx).trim()
+      this.#buf = this.#buf.slice(idx + 1)
+      if (line !== '') this.#handleLine(line)
+      idx = this.#buf.indexOf('\n')
+    }
+  }
+
+  #pending: ((v: UskeyResult | undefined) => void) | undefined
+
+  #handleLine(line: string): void {
+    let parsed: { ready?: unknown; uskey?: unknown; qimei36?: unknown; error?: unknown }
+    try {
+      parsed = JSON.parse(line) as typeof parsed
+    } catch {
+      return
+    }
+    if (parsed.ready === true) return
+    const resolve = this.#pending
+    this.#pending = undefined
+    if (resolve === undefined) return
+    if (parsed.error !== undefined || typeof parsed.uskey !== 'string' || parsed.uskey === '') {
+      this.lastError = String(parsed.error ?? 'uskey 为空')
+      resolve(undefined)
+      return
+    }
+    resolve({
+      uskey: parsed.uskey,
+      qimei36: typeof parsed.qimei36 === 'string' ? parsed.qimei36 : '',
+    })
+  }
+
+  #failAll(): void {
+    const resolve = this.#pending
+    this.#pending = undefined
+    resolve?.(undefined)
+    for (const { resolve: r, timer } of this.#queue) {
+      clearTimeout(timer)
+      r(undefined)
+    }
+    this.#queue = []
+  }
+
+  /** 生成一次；失败返回 undefined */
+  async generate(busInfo: string, timeoutMs = 8000): Promise<UskeyResult | undefined> {
+    if (this.#child === undefined) {
+      this.#child = this.#spawn()
+      if (this.#child === undefined) return undefined
+      // 等 provider 打印 ready（最多 8s）
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 3000)
+        this.#child!.stdout.once('data', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+    const child = this.#child
+    if (child === undefined) return undefined
+
+    return await new Promise<UskeyResult | undefined>((resolve) => {
+      if (this.#pending !== undefined) {
+        // 已有请求在等：串行化，直接排队（provider 是逐行处理的）
+        this.#queue.push({ resolve, timer: setTimeout(() => resolve(undefined), timeoutMs) })
+        return
+      }
+      const timer = setTimeout(() => {
+        this.#pending = undefined
+        resolve(undefined)
+      }, timeoutMs)
+      this.#pending = (v) => {
+        clearTimeout(timer)
+        resolve(v)
+        // 唤醒下一个排队者
+        const next = this.#queue.shift()
+        if (next !== undefined) {
+          clearTimeout(next.timer)
+          void this.generate(busInfo, timeoutMs).then(next.resolve)
+        }
+      }
+      try {
+        child.stdin.write(`${JSON.stringify({ bus_info: busInfo })}\n`)
+      } catch (err) {
+        this.lastError = String((err as Error)?.message ?? err)
+        this.#pending = undefined
+        clearTimeout(timer)
+        resolve(undefined)
+      }
+    })
+  }
+
+  close(): void {
+    const child = this.#child
+    this.#child = undefined
+    try {
+      child?.stdin.end()
+      child?.kill()
+    } catch {
+      // 已经退出
+    }
+  }
+}
+
+/** 全局单例（跨请求复用同一个 Python 进程） */
+export const uskeyProvider = new UskeyProvider()
+
+/**
+ * 调 `beacon_wrapper.dll` 现算 uskey 与 qimei36。
+ *
+ * @returns 生成结果；DLL 缺失或调用失败返回 undefined（调用方退回随机 uskey）
+ */
+export async function generateUskey(nativeDir: NativeDir, busInfo: string): Promise<UskeyResult | undefined> {
+  uskeyProvider.attach(nativeDir)
+  return await uskeyProvider.generate(busInfo)
+}

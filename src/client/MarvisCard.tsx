@@ -11,7 +11,10 @@ import type * as React from 'react'
 import { useCallback, useEffect, useState } from 'react'
 
 interface ModelInfo {
+  /** DSH 侧的 model id —— 恒等于静态声明名，不随上游路由漂 */
   id: string
+  /** 上游实测到的真实模型名（没实测过时等于 id） */
+  name?: string
   slot: string
   contextWindow: number
   maxTokens: number
@@ -508,8 +511,8 @@ export function MarvisCard(): React.JSX.Element {
                 title={
                   dead
                     ? `上游拒绝：${m.unavailable?.code} ${m.unavailable?.message ?? ''}`
-                    : m.declared !== undefined && m.declared !== m.id
-                      ? `声明名 ${m.declared} → 上游实测 ${m.id}`
+                    : m.name !== undefined && m.name !== m.id
+                      ? `声明名 ${m.id} → 上游实测 ${m.name}`
                       : undefined
                 }
                 style={{
@@ -543,8 +546,8 @@ export function MarvisCard(): React.JSX.Element {
                 {!dead && m.observed === false && (
                   <span style={{ color: C.labelTertiary, fontSize: 11 }}>未实测</span>
                 )}
-                {!dead && m.declared !== undefined && m.declared !== m.id && (
-                  <span style={{ color: C.warn, fontSize: 11 }}>实测</span>
+                {!dead && m.name !== undefined && m.name !== m.id && (
+                  <span style={{ color: C.warn, fontSize: 11 }}>实测 {m.name}</span>
                 )}
                 <span style={{ color: C.labelTertiary, fontSize: 11 }}>
                   {m.supportsImages ? '图片 ' : ''}

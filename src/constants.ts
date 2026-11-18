@@ -82,5 +82,17 @@ export const CLIENT_VERSION = '1.60.3300.765'
  */
 export const USKEY_BYTES = 376
 
+/**
+ * uskey 的固定前缀。
+ *
+ * 真实 uskey 由 Qimei SDK 本地算出，base64 后固定以此开头
+ * （Windows 是 `CsDVDCER`，macOS 是 `CiDVDCER`）。
+ *
+ * ⚠ 「服务端不校验内容」是 2026-10-01 的实测结论，而该上游的规则被证实会变
+ *   （首行身份句过滤 2026-11-17 当场翻转）。所以带上真实前缀以贴近客户端形态：
+ *   加它是零成本的，内容仍然是随机的，上游若真校验前缀也不至于被拒。
+ */
+export const USKEY_PREFIX = 'CsDVDCER'
+
 /** 默认输出上限（Marvis 的 default 槽位写的是 32000） */
 export const DEFAULT_OUTPUT = 32_000

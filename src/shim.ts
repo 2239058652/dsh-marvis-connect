@@ -15,10 +15,11 @@
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { BASE_V1 } from './constants.ts'
 import { llmHeaders, type Credentials } from './protocol.ts'
+import { buildBusInfo, findNativeDir, generateUskey, newMarvisId } from './uskey.ts'
 import {
   FALLBACK_FIRST_LINE,
   InvalidImageError,
@@ -140,6 +141,8 @@ interface PrepareResult {
   unavailableModel: string | null
   /** 归一后的槽位名（记实测结果用）；请求里没带 model 时为空串 */
   slot: string
+  /** 请求体里原始的 model 值（喂给 uskey 的 bus_info） */
+  model: string
 }
 
 /**
@@ -156,7 +159,7 @@ async function prepareBody(
     json = JSON.parse(raw) as Record<string, unknown>
   } catch {
     // 不是 JSON 就原样转发；槽位未知（记不了实测结果）
-    return { body: raw, unavailableModel: null, slot: '' }
+    return { body: raw, unavailableModel: null, slot: '', model: '' }
   }
 
   let changed = false
@@ -169,7 +172,7 @@ async function prepareBody(
   }
   const modelId = json.model === undefined || json.model === null ? '' : String(json.model)
   if (modelId !== '' && isUnavailableModel(modelId)) {
-    return { body: raw, unavailableModel: modelId, slot: modelId }
+    return { body: raw, unavailableModel: modelId, slot: modelId, model: modelId }
   }
 
   // 2. tools：补 type:"object"
@@ -207,7 +210,12 @@ async function prepareBody(
     // 不主动加：让上游用它的默认值，避免与 pi-ai 的预算冲突
   }
 
-  return { body: changed ? JSON.stringify(json) : raw, unavailableModel: null, slot: canonicalModelId(json.model) }
+  return {
+    body: changed ? JSON.stringify(json) : raw,
+    unavailableModel: null,
+    slot: canonicalModelId(json.model),
+    model: modelId,
+  }
 }
 
 // ────────────────────────── shim ──────────────────────────
@@ -297,11 +305,59 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
 
     // ⚠ 每次请求都重新签 uskey —— 它是一次性的。
     // 槽位跟着这次请求走，用来把响应里的真实 model 记到对的槽位上。
+    //
+    // 2026-11-18：上游加了准入校验，随机 uskey 一律 4100404。
+    // 必须用 beacon_wrapper.dll 现算（见 uskey.ts），且 bus_info 里带真实 openid。
     const slot = prepared.slot
+    const conversationId = newMarvisId('conv')
+    const responseId = newMarvisId('resp')
+    const nonce = randomUUID()
+
+    const nav = findNativeDir()
+    const generated =
+      nav === undefined
+        ? undefined
+        : await generateUskey(
+            nav,
+            buildBusInfo(
+              {
+                model: prepared.model === '' ? slot : prepared.model,
+                originOpenID: acct.openid,
+                agentTag: 'main',
+                conversationId,
+                responseId,
+                scene: 'agent_chat',
+              },
+              nonce,
+            ),
+          )
+
+    if (generated === undefined && nav !== undefined) {
+      logger?.warn('dsh-marvis-connect: beacon 生成 uskey 失败，本次退回随机 uskey（大概率 403）')
+    }
+    if (nav === undefined) {
+      logger?.warn('dsh-marvis-connect: 没找到 beacon_wrapper.dll（未安装 Marvis 客户端），退回随机 uskey（上游会 403）')
+    }
+
+    const headers = llmHeaders(acct, {
+      agentTag: 'main',
+      scene: 'agent_chat',
+      conversationId,
+      responseId,
+      requestId: responseId,
+      ext: {
+        ...(generated === undefined ? {} : { uskey: generated.uskey, qimei36: generated.qimei36 }),
+        nonce,
+        reqScene: 0,
+        clientPlatform: 'Windows',
+        clientPlatformVersion: '1.60.3400.35',
+      },
+    })
+
     const callUpstream = (body: string): Promise<Response> =>
       fetch(`${BASE_V1}/chat/completions`, {
         method: 'POST',
-        headers: llmHeaders(acct),
+        headers,
         body,
         signal: AbortSignal.timeout(STREAM_IDLE_TIMEOUT_MS),
       })
