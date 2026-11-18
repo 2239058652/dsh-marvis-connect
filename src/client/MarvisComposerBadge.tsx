@@ -137,33 +137,48 @@ export function MarvisComposerBadge({
     if (!mine) setOpen(false)
   }, [mine])
 
-  const load = useCallback(async (signal?: AbortSignal): Promise<void> => {
-    setBusy(true)
-    setError(undefined)
-    try {
-      const value = await getJson<StatusView>('/api/marvis/status', signal)
-      if (abortedOf(signal)) return
-      setStatus(value)
-      setNow(Date.now())
-      if (value.signedIn) {
-        // 余额是另外一条路由；它失败不该让整个面板显示成错误状态
-        const walletJson = await getJson<{ ok?: boolean; wallet?: WalletView; error?: string }>(
-          '/api/marvis/wallet',
-          signal,
-        ).catch(() => undefined)
-        if (abortedOf(signal)) return
-        setWallet(walletJson?.ok === true ? walletJson.wallet : undefined)
-      } else {
-        setWallet(undefined)
+  /**
+   * 拉一次账号/模型状态。
+   *
+   * @param signal 取消信号
+   * @param silent 静默模式：后台轮询用，不显示 busy、不覆盖已有错误
+   * @param skipWallet 不拉余额。后台轮询用 —— 徽标左侧只需要模型名，
+   *                   余额走的是另一条会真打上游的接口，没必要 30 秒一次
+   */
+  const load = useCallback(
+    async (signal?: AbortSignal, silent = false, skipWallet = false): Promise<void> => {
+      if (!silent) {
+        setBusy(true)
+        setError(undefined)
       }
-    } catch (failure: unknown) {
-      if (abortedOf(signal)) return
-      setError(failure instanceof Error ? failure.message : String(failure))
-    } finally {
-      if (!abortedOf(signal)) setBusy(false)
-    }
-  }, [])
+      try {
+        const value = await getJson<StatusView>('/api/marvis/status', signal)
+        if (abortedOf(signal)) return
+        setStatus(value)
+        setNow(Date.now())
+        if (skipWallet) return
+        if (value.signedIn) {
+          // 余额是另外一条路由；它失败不该让整个面板显示成错误状态
+          const walletJson = await getJson<{ ok?: boolean; wallet?: WalletView; error?: string }>(
+            '/api/marvis/wallet',
+            signal,
+          ).catch(() => undefined)
+          if (abortedOf(signal)) return
+          setWallet(walletJson?.ok === true ? walletJson.wallet : undefined)
+        } else {
+          setWallet(undefined)
+        }
+      } catch (failure: unknown) {
+        if (abortedOf(signal)) return
+        if (!silent) setError(failure instanceof Error ? failure.message : String(failure))
+      } finally {
+        if (!abortedOf(signal) && !silent) setBusy(false)
+      }
+    },
+    [],
+  )
 
+  // 打开弹窗时立刻拉一次（要显示余额等实时数据）
   useEffect(() => {
     if (!open) return
     const controller = new AbortController()
@@ -172,6 +187,30 @@ export function MarvisComposerBadge({
       controller.abort()
     }
   }, [open, load])
+
+  /**
+   * 后台轮询状态。
+   *
+   * 徽标左侧那行字要显示「上游实际返回的模型名」，它来自 `/api/marvis/status`
+   * 里的 `models[].name`。之前只在弹窗打开时拉，所以关着弹窗时那行字一直
+   * 停在 model id 上，要么点一下弹窗、要么切一次模型才会变。
+   *
+   * 这里改成常驻轮询：只在 marvis 是当前 provider 时跑，30 秒一次，
+   * 切走就停。
+   */
+  useEffect(() => {
+    if (!mine) return
+    const controller = new AbortController()
+    // 首拉也走静默：刚挂载时不该闪一下 busy
+    void load(controller.signal, true, true)
+    const timer = setInterval(() => {
+      void load(undefined, true, true)
+    }, 30_000)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+    }
+  }, [mine, load])
 
   useEffect(() => {
     if (!open) return
