@@ -36,18 +36,27 @@ const DEFAULT_OUTPUT = 32_000
 /**
  * 静态模型表。
  *
- * 注意：
- *  - 上下文窗口按 1M 声明：实测 `main-auto` 发 190,511 tokens 仍返回 200，
- *    已远超 `config_defaults.yaml` 声明的 128k。
- *  - `deepseek-v4-pro-external` 实测回的是 `deepseek-v4-1-flash-261017`，**不是**名字暗示的 pro。
- *    留这条的理由：auto 家族会被按账号改路由，这条是固定映射，可作为替代槽位。
- *  - `file-auto` / `computer-auto` / `browser-auto` / `app-auto` 实测全部路由到同一个快照，
- *    列出来只会在选择器里重复 4 条同名模型，所以只留 `main-auto`。
+ * ⚠ 2026-11-18 全表按实测重写。上一版的名字和实际模型大面积对不上
+ *   （`deepseek-v4-pro-external` 实际跑 flash、`hy3-preview-agent` 实际跑
+ *   deepseek），界面上等于在误导用户。
+ *
+ * 实测方法：直接打 `/v1/chat/completions`，读响应头
+ *   `marvis-routed-model` > `marvis-actual-model`（body 里的 `model`
+ *   从 2026-11-18 起恒为 `default`，不可用）。
+ *
+ * 其他约束：
+ *  - 上下文窗口按 1M 声明：实测 `main-auto` 发 190,511 tokens 仍返回 200。
+ *  - `file-auto` / `computer-auto` / `browser-auto` / `app-auto` 实测全部
+ *    路由到同一个快照，列出来只会在选择器里重复，所以只留 `main-auto`。
+ *  - 已下线（回 `4130001 无效模型id`）的槽位不再列表：`claude-sonnet-4-6`、
+ *    `claude-opus-4-6`、`gpt-5.4`。留着只会让用户选到必然 400 的项。
  */
 const TABLE: readonly MarvisSlot[] = [
   {
+    // 智能路由：服务端按任务难度挑模型。当前实测稳定落在 qwen-finetune-Dpo-1020，
+    // 但这是**服务端行为**，名字保留成「智能路由」而不是某个具体模型名。
     slot: 'main-auto',
-    name: 'deepseek-v4-1-flash-261017',
+    name: 'Marvis 智能路由',
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: true,
@@ -55,7 +64,7 @@ const TABLE: readonly MarvisSlot[] = [
   },
   {
     slot: 'deepseek-v4-pro-external',
-    name: 'deepseek-v4-1-flash-261017-antidowngrade',
+    name: 'deepseek-v4.1-flash-external',
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: true,
@@ -63,7 +72,7 @@ const TABLE: readonly MarvisSlot[] = [
   },
   {
     slot: 'hy3-preview-agent',
-    name: 'deepseek-v4-flash-ga-260731',
+    name: 'deepseek-v4-flash-volcengine',
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: false,
@@ -75,30 +84,6 @@ const TABLE: readonly MarvisSlot[] = [
     contextWindow: 1_000_000,
     maxTokens: DEFAULT_OUTPUT,
     supportsImages: false,
-    efforts: ['low', 'high', 'max'],
-  },
-  {
-    slot: 'claude-sonnet-4-6',
-    name: 'claude-sonnet-4-6',
-    contextWindow: 1_000_000,
-    maxTokens: DEFAULT_OUTPUT,
-    supportsImages: true,
-    efforts: ['low', 'high', 'max'],
-  },
-  {
-    slot: 'claude-opus-4-6',
-    name: 'claude-opus-4-6',
-    contextWindow: 1_000_000,
-    maxTokens: DEFAULT_OUTPUT,
-    supportsImages: true,
-    efforts: ['low', 'high', 'max'],
-  },
-  {
-    slot: 'gpt-5.4',
-    name: 'gpt-5.4-2026-03-05',
-    contextWindow: 1_000_000,
-    maxTokens: DEFAULT_OUTPUT,
-    supportsImages: true,
     efforts: ['low', 'high', 'max'],
   },
   {

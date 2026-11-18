@@ -18,7 +18,8 @@ const test = (name, fn) => cases.push({ name, fn })
 
 test('模型名 → 槽位名 的归一', () => {
   assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'main-auto')
-  assert.equal(models.canonicalModelId('claude-opus-4-6'), 'claude-opus-4-6')
+  // 已下线的槽位：老会话里存过，归一到一个能用的槽位上
+  assert.equal(models.canonicalModelId('claude-opus-4-6'), 'main-auto')
   assert.equal(models.canonicalModelId('main-auto'), 'main-auto')
   // 旧数字下标
   assert.equal(models.canonicalModelId('0'), 'main-auto')
@@ -28,9 +29,23 @@ test('模型名 → 槽位名 的归一', () => {
 })
 
 test('槽位名 → 显示名', () => {
-  assert.equal(models.displayModelId('main-auto'), 'deepseek-v4-1-flash-261017')
+  assert.equal(models.displayModelId('main-auto'), 'Marvis 智能路由')
   assert.equal(models.displayModelId('hy3-preview-agent-real'), 'hy3')
   assert.equal(models.displayModelId('unknown'), 'unknown')
+})
+
+test('已下线的旧显示名仍能归一到可用槽位', () => {
+  // 2026-11-18 静态表按实测重写，旧名必须继续认，否则已有会话会 400
+  assert.equal(models.canonicalModelId('deepseek-v4-1-flash-261017'), 'main-auto')
+  assert.equal(
+    models.canonicalModelId('deepseek-v4-1-flash-261017-antidowngrade'),
+    'deepseek-v4-pro-external',
+  )
+  assert.equal(models.canonicalModelId('deepseek-v4-flash-ga-260731'), 'hy3-preview-agent')
+  // 上游已下线（4130001 无效模型id）的槽位：老会话里存过这些名字
+  for (const dead of ['claude-sonnet-4-6', 'claude-opus-4-6', 'gpt-5.4-2026-03-05']) {
+    assert.equal(models.canonicalModelId(dead), 'main-auto', `${dead} 应当兜底到 main-auto`)
+  }
 })
 
 test('不可用模型名单', () => {
@@ -258,10 +273,11 @@ test('conv / resp id 形态正确且每次不同', async () => {
 
 test('catalog 的槽位与模型 id 一一对应', async () => {
   const slots = catalog.allSlots()
-  assert.equal(slots.length, 8)
+  // 2026-11-18 按实测重写后剩 5 条（两个 claude 槽位和 gpt-5.4 已下线）
+  assert.equal(slots.length, 5)
   // 槽位名不能重复，显示名也不能重复
-  assert.equal(new Set(slots.map((s) => s.slot)).size, 8)
-  assert.equal(new Set(slots.map((s) => s.name)).size, 8)
+  assert.equal(new Set(slots.map((s) => s.slot)).size, slots.length)
+  assert.equal(new Set(slots.map((s) => s.name)).size, slots.length)
   // 每条都要能被双向归一到自己
   for (const s of slots) {
     assert.equal(models.canonicalModelId(s.name), s.slot)
@@ -271,12 +287,12 @@ test('catalog 的槽位与模型 id 一一对应', async () => {
 
 test('实测覆盖：显示名跟随上游真实模型', () => {
   const rows = catalog.resolveSlots(
-    { 'deepseek-v4-pro-external': { served: 'deepseek-v4-1-flash-261017' } },
+    { 'deepseek-v4-pro-external': { served: 'deepseek-v4.1-flash-external' } },
     {},
   )
   const anti = rows.find((r) => r.slot === 'deepseek-v4-pro-external')
-  assert.equal(anti.name, 'deepseek-v4-1-flash-261017', '应当用实测值')
-  assert.equal(anti.declared, 'deepseek-v4-1-flash-261017-antidowngrade', '声明的名字仍可对照')
+  assert.equal(anti.name, 'deepseek-v4.1-flash-external', '应当用实测值')
+  assert.equal(anti.declared, 'deepseek-v4.1-flash-external', '静态表已按实测重写')
   assert.equal(anti.observed, true)
 
   const main = rows.find((r) => r.slot === 'main-auto')
@@ -287,26 +303,26 @@ test('实测覆盖：显示名跟随上游真实模型', () => {
 test('实测失败：被上游拒绝的槽位带出错误码', () => {
   const rows = catalog.resolveSlots(
     {},
-    { 'claude-sonnet-4-6': { code: '4130001', message: '无效模型id' } },
+    { 'main-auto': { code: '4130001', message: '无效模型id' } },
   )
-  const claude = rows.find((r) => r.slot === 'claude-sonnet-4-6')
-  assert.equal(claude.failure?.code, '4130001')
-  assert.equal(claude.observed, false)
+  const main = rows.find((r) => r.slot === 'main-auto')
+  assert.equal(main.failure?.code, '4130001')
+  assert.equal(main.observed, false)
 })
 
 test('model id 用声明名，不随上游路由漂移', () => {
-  // 同一个槽位，上游这次返回旧快照
+  // 同一个槽位，上游这次返回了别的模型
   const rows = catalog.resolveSlots({ 'main-auto': { served: 'deepseek-v4-flash-ga-260731' } }, {})
   const main = rows.find((r) => r.slot === 'main-auto')
   // 声明名（= DSH 侧 model id）必须稳定；实测名只出现在 name 上
-  assert.equal(main.declared, 'deepseek-v4-1-flash-261017')
+  assert.equal(main.declared, 'Marvis 智能路由')
   assert.equal(main.name, 'deepseek-v4-flash-ga-260731')
 
   // disabledModels 按声明名匹配时，不会误伤 main-auto
   const blocked = new Set(['deepseek-v4-flash-ga-260731'])
   const visible = rows.filter((r) => !blocked.has(r.declared))
   assert.ok(
-    visible.some((r) => r.declared === 'deepseek-v4-1-flash-261017'),
+    visible.some((r) => r.declared === 'Marvis 智能路由'),
     'main-auto 不该被另一个槽位的同实测名藏掉',
   )
 })

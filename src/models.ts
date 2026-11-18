@@ -35,9 +35,27 @@ const MODEL_ALIASES: Readonly<Record<string, string>> = Object.fromEntries(
   allSlots().map((s, index) => [String(index), s.slot] as const),
 )
 
-/** 已下线的旧显示名 → 当前槽位 */
+/**
+ * 已下线的旧显示名 → 当前槽位。
+ *
+ * ⚠ 2026-11-18 静态表按实测重写后，`main-auto` 的显示名从
+ *   `deepseek-v4-1-flash-261017` 改成了 `Marvis 智能路由`。已有会话里存的是
+ *   旧名，不在这里兜底的话会被当成未知 id 原样发给上游（400 无效模型id）。
+ *
+ * 下面几条都是「上一版静态表里的名字」→ 它当时对应的槽位。
+ */
 const LEGACY_DISPLAY_ALIASES: Readonly<Record<string, string>> = {
   'deepseek-v4-pro-202606': 'deepseek-v4-pro-external',
+  // 上一版 main-auto 的显示名
+  'deepseek-v4-1-flash-261017': 'main-auto',
+  // 上一版 deepseek-v4-pro-external 的显示名
+  'deepseek-v4-1-flash-261017-antidowngrade': 'deepseek-v4-pro-external',
+  // 上一版 hy3-preview-agent 的显示名
+  'deepseek-v4-flash-ga-260731': 'hy3-preview-agent',
+  // 已下线的槽位：老会话里存过这些名字，归一到一个能用的槽位上
+  'claude-sonnet-4-6': 'main-auto',
+  'claude-opus-4-6': 'main-auto',
+  'gpt-5.4-2026-03-05': 'main-auto',
 }
 
 /**
