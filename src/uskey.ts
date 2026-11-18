@@ -269,11 +269,6 @@ class UskeyProvider {
   /** 生成一次；失败返回 undefined */
   async generate(busInfo: string, timeoutMs = 8000): Promise<UskeyResult | undefined> {
     if (this.#child === undefined) {
-      // ⚠ 必须在本进程加载 DLL **之前**清 WAL：
-      //   上一次运行留下的 WAL 只有在没有任何进程持有句柄时才删得掉。
-      //   放到这里是因为插件 close() 依赖 dispose 钩子，而 DSH 被强杀时
-      //   那个钩子不会跑（实测重启后 WAL 原封不动）。
-      trimQimeiWal()
       this.#child = this.#spawn()
       if (this.#child === undefined) return undefined
       // 等 provider 打印 ready —— 用标志位 + 轮询，别用 stdout.once('data')：
@@ -328,45 +323,40 @@ class UskeyProvider {
   }
 
   /**
-   * 关掉 provider 并清理 Qimei 的 WAL。
+   * 关掉 provider。
    *
-   * ⚠ 不能直接 kill()：Python 侧要靠「stdin EOF → 退出循环 → beacon_shutdown
-   *   → 删 WAL」这条路径清理。kill 掉的话它来不及跑，WAL 会一直留着
-   *   （实测重启后 2,006,472 字节纹丝不动）。
+   * ⚠ 不能直接 kill()：Python 侧要靠「stdin EOF → 退出循环 → beacon_shutdown」
+   *   这条路径正常收尾。所以先 end() stdin 让它自己退，超时才 kill。
    *
-   * 所以：先 end() stdin 让它自己退，超时才 kill，最后不管怎么退，
-   * 都在 Node 侧再删一次 WAL 兜底。
+   * 这里**不清理 WAL**：实测无论在 shutdown 之后还是进程退出之后，
+   * DSH 主进程仍持有句柄，rmSync 一律 EPERM。清理放在插件加载时
+   * （`index.ts` 里调 `trimQimeiWal()`），那时才一定没人占用。
    */
   async close(): Promise<void> {
     const child = this.#child
     this.#child = undefined
     this.#ready = false
-    if (child !== undefined) {
-      const exited = new Promise<void>((resolve) => {
-        child.once('exit', () => resolve())
-        // 进程可能已经死了，再兜一次
-        if (child.exitCode !== null) resolve()
-      })
+    if (child === undefined) return
+    const exited = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve())
+      if (child.exitCode !== null) resolve()
+    })
+    try {
+      child.stdin.end()
+    } catch {
+      // stdin 已关
+    }
+    const timedOut = await Promise.race([
+      exited.then(() => false),
+      new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
+    ])
+    if (timedOut) {
       try {
-        child.stdin.end()
+        child.kill()
       } catch {
-        // stdin 已关
-      }
-      const timedOut = await Promise.race([
-        exited.then(() => false),
-        new Promise<boolean>((r) => setTimeout(() => r(true), 2000)),
-      ])
-      if (timedOut) {
-        try {
-          child.kill()
-        } catch {
-          // 已退出
-        }
-        // 给 kill 一点时间让句柄释放
-        await new Promise((r) => setTimeout(r, 300))
+        // 已退出
       }
     }
-    trimQimeiWal()
   }
 }
 
@@ -383,7 +373,7 @@ class UskeyProvider {
  *
  * 失败一律忽略：这点磁盘不值得让插件报错。
  */
-function trimQimeiWal(): void {
+export function trimQimeiWal(): void {
   if (process.platform !== 'win32') return
   const appData = process.env.APPDATA
   if (appData === undefined || appData === '') return

@@ -331,7 +331,6 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
               nonce,
             ),
           )
-
     if (generated === undefined && nav !== undefined) {
       logger?.warn('dsh-marvis-connect: beacon 生成 uskey 失败，本次退回随机 uskey（大概率 403）')
     }

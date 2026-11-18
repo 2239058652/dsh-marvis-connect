@@ -49,7 +49,7 @@ import { ObservedStore } from './observed.ts'
 import { registerMarvisRoutes } from './web.ts'
 import { createMarvisAdapter, MARVIS_PROVIDER, type MarvisAdapter } from './adapter.ts'
 import { createMarvisShim, type FirstLineMode } from './shim.ts'
-import { closeUskeyProvider } from './uskey.ts'
+import { closeUskeyProvider, trimQimeiWal } from './uskey.ts'
 import { FALLBACK_FIRST_LINE } from './normalize.ts'
 import { refreshAccount, needsRefresh } from './refresh.ts'
 import type { MarvisAccount } from './protocol.ts'
@@ -179,6 +179,20 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
 
   void (async () => {
     await observed.load().catch(() => undefined)
+
+    // 插件加载时清一次 Qimei 的 WAL。
+    //
+    // ⚠ 为什么是这里：这个时刻 provider 进程一定还没起来，文件必然没人占用，
+    //   所以删得掉。放到「第一次请求时」或「close() 时」都试过，前者会因为
+    //   上一个 DSH 进程的 provider 还没完全退出而 EPERM，后者在 DSH 被强杀时
+    //   根本不会执行。
+    //
+    // 实测：WAL 每个 provider 进程追加约 130KB，与请求次数无关
+    //   （连发 20 次请求，大小一点没变）。一次会话一般只建 1-2 个 provider，
+    //   所以只要每次启动清一次，就不会累积。
+    //   设备指纹存在主库 bc_*.db 里，删 WAL 不影响指纹（实测删前删后
+    //   beacon_get_qimei() 返回同一个值）。
+    trimQimeiWal()
 
     // adapter 在 shim 之后就绪；shim 的 onServedChange 要用它，所以先声明后赋值
     let marvis: MarvisAdapter | undefined
