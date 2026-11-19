@@ -45,6 +45,7 @@ import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import Schema from '@deepseek-ai/schemastery'
 import { MarvisAuthStore, dshHome } from './auth.ts'
+import { MarvisModelStore, marvisModelsPath } from './model-store.ts'
 import { ObservedStore } from './observed.ts'
 import { registerMarvisRoutes } from './web.ts'
 import { createMarvisAdapter, MARVIS_PROVIDER, type MarvisAdapter } from './adapter.ts'
@@ -76,15 +77,16 @@ function resolveEntryId(ctx: Context): string {
 /**
  * 插件配置。
  *
- * 三个字段，全部写进 profile 的 `cordis.patch.yml`，重启后保持：
- *   · `disabledModels` 从模型选择器里隐藏的模型 id
+ * 写进 profile 的 `cordis.patch.yml`，重启后保持：
  *   · `firstLineMode`  首行改写的档位
  *   · `firstLineText`  自定义首行（留空 = 内置兜底句）
+ *
+ * `disabledModels` 已废弃：禁用清单搬到 `.marvis-models.json`（见
+ * `MarvisModelStore`），这里只留作一次性迁移的来源。
  */
 export const Config = Schema.object({
   disabledModels: Schema.array(Schema.string())
-    .description('从 DSH 模型选择器里隐藏的模型 id；在插件页切换')
-    .default([])
+    .description('Deprecated: moved to .marvis-models.json (read once for migration)')
     .volatile(),
   firstLineMode: Schema.union(['off', 'blocked', 'always'])
     .description('身份句改写档位：off=只走白名单，blocked=被拒绝时加引导词重试一次，always=每个请求都换首行')
@@ -143,11 +145,17 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
     }
   }
 
-  const disabledModels = (): readonly string[] => {
-    const value = readField(config.disabledModels)
-    if (!Array.isArray(value)) return []
-    return value.filter((id): id is string => typeof id === 'string' && id !== '')
-  }
+  /**
+   * 模型禁用清单。
+   *
+   * 读**插件自己的文件**（内存副本），不再读 settings —— settings 文档被重置时
+   * 整条 entry 会消失，schema 默认值（空数组 = 全部启用）会把用户的禁用静默抹掉。
+   */
+  const modelStore = new MarvisModelStore(marvisModelsPath())
+  // 同步读盘必须在 apply() 里完成：卡片路由已经注册、但 shim 可能还没 ready，
+  // 这中间点一下开关会用空清单覆盖掉磁盘上已有的禁用清单（实测丢过）。
+  modelStore.loadSync()
+  const disabledModels = (): readonly string[] => modelStore.blocked()
 
   /**
    * 取当前登录态；必要时先续期。
@@ -219,15 +227,14 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
     let releaseAdapter: (() => void) | undefined
     let reapply: (() => void) | undefined
 
+    /** 禁用清单早已搬到插件自己的文件；firstLine* 仍走 settings。 */
     const settings = {
       blockedIds: (): readonly string[] => disabledModels(),
       setBlocked: async (ids: string[]): Promise<void> => {
-        const service = ctx.get('settings') as
-          | { update?: (ns: string, values: Record<string, unknown>) => Promise<void> }
-          | undefined
-        if (service?.update === undefined) throw new Error('settings 服务不可用')
-        await service.update(resolveEntryId(ctx), { disabledModels: ids })
+        // 先落盘，成功后再重建 provider：写失败时界面不能显示「已禁用」。
+        await modelStore.save(ids)
         reapply?.()
+        announceModels()
       },
       firstLine,
       setFirstLine: async (next: { mode?: FirstLineMode; text?: string }): Promise<void> => {
@@ -242,7 +249,19 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
       },
     }
 
-    // 配置被改写（插件页开关、热重载、手改 cordis.patch.yml）时同步一次
+    /**
+     * 目录变了之后必须做的一件事。
+     *
+     * `invalidate()` 只重建 adapter 内部的 profiles，**不会**通知前端；前端模型
+     * 选择器监听 `llm/models-updated(provider)`，收到才重新拉 `listModels()`。
+     * 漏掉广播的表现是「界面不更新，得手动刷新页面」。
+     */
+    const announceModels = (): void => {
+      reapply?.()
+      ctx.events.emit('llm/models-updated', MARVIS_PROVIDER)
+    }
+
+    // 配置被改写（首行档位、热重载、手改 cordis.patch.yml）时同步一次
     ctx.effect(() =>
       ctx.on('loader/volatile-update' as never, ((paths: readonly (readonly string[])[]) => {
         if (paths.length === 0) return
@@ -250,7 +269,27 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
       }) as never),
     )
 
+
     // ── provider ────────────────────────────────────────────────
+    // 禁用清单在 apply() 里已经同步读进内存（loadSync），这里只剩一次性迁移。
+    // 老版本把清单存在 profile 的 `disabledModels` 里。搬一次，否则升级后
+    // 用户会看到所有模型又回来了。
+    // 只在清单文件还不存在时搬：文件存在但清单为空，说明用户后来把模型
+    // 全启用了，这时再搬旧的会把他的选择又改回去。
+    if (!modelStore.hasFile()) {
+      const legacy = readField(config.disabledModels)
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        try {
+          await modelStore.save(legacy)
+          ctx.logger.info(
+            `dsh-marvis-connect: migrated ${legacy.length} disabled model(s) from settings to ${marvisModelsPath()}`,
+          )
+        } catch (error) {
+          ctx.logger.warn('dsh-marvis-connect: 迁移模型禁用清单失败', error)
+        }
+      }
+    }
+
     marvis = createMarvisAdapter({
       shim,
       disabledModels,

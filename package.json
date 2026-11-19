@@ -20,7 +20,7 @@
   "scripts": {
     "build": "tsdown && node scripts/wrap-client.mjs",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.client.json",
-    "test": "node --experimental-strip-types test/offline.test.mjs",
+    "test": "node --experimental-strip-types test/offline.test.mjs && node --experimental-strip-types test/model-store.test.mjs",
     "check": "pnpm run typecheck && pnpm run build && pnpm run test"
   },
   "exports": {
