@@ -29,7 +29,9 @@
     },
     "./client": "./lib/client/index.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./icon.png",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "lib",
@@ -37,7 +39,9 @@
     "native",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "icon.png",
+    "locale/*.json"
   ],
   "license": "MIT",
   "dsh": {
