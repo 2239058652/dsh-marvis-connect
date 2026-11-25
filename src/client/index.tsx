@@ -24,6 +24,9 @@ import type { ModelSelectionStore } from './MarvisComposerBadge.tsx'
 
 /** 卡片对外导出：`dsh-connect-hub` 通过 `dsh.client.external` + `require` 复用它 */
 export { MarvisCard } from './MarvisCard.tsx'
+
+/** 面板图标对外导出：dsh-connect-hub 的 tab 栏复用。 */
+export { MARVIS_ICON_DATA_URI } from './marvis-icon.ts'
 export type { ModelSelectionStore }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
