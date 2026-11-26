@@ -155,7 +155,7 @@ function base64ToDataUri(data: unknown, declaredMime = ''): string {
 
 async function fetchAsDataUri(url: string, signal?: AbortSignal): Promise<string> {
   const res = await fetch(url, {
-    signal: signal ?? AbortSignal.timeout(20_000),
+    signal: signal === undefined ? AbortSignal.timeout(20_000) : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   })
   if (!res.ok) throw new InvalidImageError(`下载图片失败（HTTP ${res.status}）：${url.slice(0, 120)}`)
   const buf = Buffer.from(await res.arrayBuffer())

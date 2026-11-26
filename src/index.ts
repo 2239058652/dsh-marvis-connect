@@ -123,8 +123,12 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
   // 初始化是异步的，而 apply() 同步返回。插件在这段时间里被注销时，
   // 续体里的 ctx.effect / registerAdapter 会落到已销毁的 fiber 上。
   let disposed = false
+  let shim: ReturnType<typeof createMarvisShim> | undefined
   ctx.effect(() => () => {
     disposed = true
+    const started = shim
+    if (started !== undefined) void started.ready.then(() => started.close()).catch(() => {})
+    void closeUskeyProvider()
   })
 
   const store = new MarvisAuthStore()
@@ -187,6 +191,7 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
 
   void (async () => {
     await observed.load().catch(() => undefined)
+    if (disposed) return
 
     // 插件加载时清一次 Qimei 的 WAL。
     //
@@ -205,7 +210,7 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
     // adapter 在 shim 之后就绪；shim 的 onServedChange 要用它，所以先声明后赋值
     let marvis: MarvisAdapter | undefined
 
-    const shim = createMarvisShim({
+    const started = shim = createMarvisShim({
       credentials,
       firstLine,
       observed,
@@ -216,7 +221,7 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
     })
 
     try {
-      await shim.ready
+      await started.ready
     } catch (error) {
       ctx.logger.error('dsh-marvis-connect: shim 启动失败，provider 未注册', error)
       return
@@ -290,8 +295,9 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
       }
     }
 
+    if (disposed) return
     marvis = createMarvisAdapter({
-      shim,
+      shim: started,
       disabledModels,
       observed,
       // 不传这个，pi-ai 遇到图片会在出网前直接抛
@@ -320,15 +326,7 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
       registerMarvisRoutes(webCtx, { store, observed, settings, logger: webCtx.logger })
     })
 
-    ctx.effect(() => () => {
-      void shim.close().catch(() => {})
-      // uskey provider 是懒启动的常驻 Python 进程，插件卸载时必须收掉，
-      // 否则它会变成孤儿进程一直挂在后台等 stdin。
-      // 内部要等进程退出再删 Qimei 的 WAL，所以是异步的；这里不等它。
-      void closeUskeyProvider()
-    })
-
-    ctx.logger.info(`dsh-marvis-connect: shim 已启动 ${shim.baseUrl()}（未登录时请到设置 → 插件 → Marvis 登录）`)
+    ctx.logger.info(`dsh-marvis-connect: shim 已启动 ${started.baseUrl()}（未登录时请到设置 → 插件 → Marvis 登录）`)
   })().catch((error: unknown) => {
     ctx.logger.error('dsh-marvis-connect: 初始化失败', error)
   })

@@ -153,6 +153,7 @@ interface PrepareResult {
 async function prepareBody(
   raw: string,
   firstLine: { mode: FirstLineMode; text: string },
+  signal: AbortSignal,
 ): Promise<PrepareResult> {
   let json: Record<string, unknown>
   try {
@@ -183,7 +184,7 @@ async function prepareBody(
   }
 
   // 3. 图片归一
-  const messages0 = await normalizeMessages(json.messages)
+  const messages0 = await normalizeMessages(json.messages, signal)
   if (messages0 !== json.messages) {
     json.messages = messages0
     changed = true
@@ -228,14 +229,20 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
 
   const ready = new Promise<void>((resolve, reject) => {
     server = createServer((req, res) => {
-      void handle(req, res).catch((err: unknown) => {
+      const downstream = new AbortController()
+      const onClose = (): void => {
+        if (!res.writableEnded) downstream.abort()
+      }
+      res.once('close', onClose)
+      void handle(req, res, downstream.signal).catch((err: unknown) => {
+        if (downstream.signal.aborted || res.destroyed) return
         logger?.error('dsh-marvis-connect: shim 处理请求失败', err)
         if (!res.headersSent) {
           sendJson(res, 500, { error: { type: 'internal', message: String((err as Error)?.message ?? err) } })
         } else {
           res.end()
         }
-      })
+      }).finally(() => res.off('close', onClose))
     })
 
     server.on('error', reject)
@@ -250,7 +257,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     })
   })
 
-  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  async function handle(req: IncomingMessage, res: ServerResponse, signal: AbortSignal): Promise<void> {
     // 鉴权：pi-ai 会带 Authorization: Bearer <token>
     const auth = String(req.headers.authorization ?? '')
     const presented = auth.startsWith('Bearer ') ? auth.slice(7) : ''
@@ -267,6 +274,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     }
 
     const acct = await credentials()
+    signal.throwIfAborted()
     if (acct === undefined) {
       sendJson(res, 401, {
         error: { type: 'unauthorized', code: 'not_signed_in', message: '尚未登录 Marvis，请在设置 → 插件 → Marvis 里登录。' },
@@ -279,8 +287,9 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
 
     let prepared: PrepareResult
     try {
-      prepared = await prepareBody(rawBody, cfg)
+      prepared = await prepareBody(rawBody, cfg, signal)
     } catch (err) {
+      if (signal.aborted) return
       if (err instanceof InvalidImageError) {
         sendJson(res, 400, { error: { type: 'invalid_image', message: `图片输入无效：${err.message}` } })
         return
@@ -331,6 +340,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
               nonce,
             ),
           )
+    signal.throwIfAborted()
     if (generated === undefined && nav !== undefined) {
       logger?.warn('dsh-marvis-connect: beacon 生成 uskey 失败，本次退回随机 uskey（大概率 403）')
     }
@@ -358,13 +368,14 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
         method: 'POST',
         headers,
         body,
-        signal: AbortSignal.timeout(STREAM_IDLE_TIMEOUT_MS),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(STREAM_IDLE_TIMEOUT_MS)]),
       })
 
     let upstream: Response
     try {
       upstream = await callUpstream(prepared.body)
     } catch (err) {
+      if (signal.aborted) return
       sendJson(res, 503, {
         error: {
           type: 'upstream_unreachable',
@@ -376,12 +387,13 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     }
 
     if (upstream.ok) {
-      await pipeThrough(upstream, res, slot)
+      await pipeThrough(upstream, res, slot, signal)
       return
     }
 
     // —— 错误分流：只读**错误**的 body（成功响应绝不读）——
-    const text = await upstream.clone().text().catch(() => '')
+    const text = await upstream.text().catch(() => '')
+    if (signal.aborted) return
 
     if (AUTH_EXPIRED.test(text) || upstream.status === 401) {
       sendJson(res, 401, {
@@ -416,10 +428,11 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
       if (cfg.mode !== 'off') {
         const retried = await retryScrambled(rawBody, callUpstream, cfg)
         if (retried !== null) {
-          await pipeThrough(retried, res, slot)
+          await pipeThrough(retried, res, slot, signal)
           return
         }
       }
+      if (signal.aborted) return
       const blocked = identityBlockedInSystem(rawBody)
       sendJson(res, 403, {
         error: {
@@ -536,7 +549,11 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
    *
    * 只在收到**第一块**时尝试解析，之后不再检查。
    */
-  async function pipeThrough(upstream: Response, res: ServerResponse, slot: string): Promise<void> {
+  async function pipeThrough(upstream: Response, res: ServerResponse, slot: string, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || res.destroyed) {
+      await upstream.body?.cancel().catch(() => {})
+      return
+    }
     const headers: Record<string, string> = {}
     const ct = upstream.headers.get('content-type') ?? ''
     // 上游流式响应可能带 text/plain，但 body 是标准 SSE —— 归一化
@@ -570,7 +587,7 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     try {
       while (true) {
         const { done, value } = await reader.read()
-        if (done) break
+        if (done || signal.aborted || res.destroyed) break
         if (value === undefined) continue
 
         // 透传先于解析：字节原样写给客户端，解析失败不影响请求
@@ -591,16 +608,16 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
         }
       }
       // 流结束还没确定：用响应头兜底
-      if (!probed) record(headFallback)
+      if (!probed && !signal.aborted) record(headFallback)
     } catch (err) {
-      logger?.warn('dsh-marvis-connect: 上游流中断', err)
+      if (!signal.aborted) logger?.warn('dsh-marvis-connect: 上游流中断', err)
     } finally {
       try {
         await reader.cancel()
       } catch {
         /* 已关闭 */
       }
-      res.end()
+      if (!res.destroyed) res.end()
     }
   }
 
