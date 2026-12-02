@@ -96,6 +96,16 @@ export const Config = Schema.object({
     .description('always 模式使用的首行；留空 = 内置兜底句')
     .default('')
     .volatile(),
+  sanitizeControlChars: Schema.boolean()
+    .description(
+      '清理请求体里的控制字符（默认关）。这条规则来自别的 Marvis 接入实现，我们从未复现过' +
+        '「正文含控制字符 → 上游 403」，而且正常请求里控制字符会被 JSON.stringify 转义，不会以裸字节出现。' +
+        '只有确实遇到相关 403 时才建议打开。',
+    )
+    .default(false)
+    // volatile：和 firstLine* 一样，改这个值不该触发插件 remount（那会重启
+    // shim 与 uskey provider）。值在每次请求时懒读，所以热更新就够。
+    .volatile(),
 })
 
 /** 一个配置字段：要么是裸值，要么是 loader 提交写入的引用 */
@@ -105,6 +115,7 @@ export interface ConfigShape {
   disabledModels?: Field<string[]>
   firstLineMode?: Field<'off' | 'blocked' | 'always'>
   firstLineText?: Field<string>
+  sanitizeControlChars?: Field<boolean>
 }
 
 /**
@@ -210,9 +221,19 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
     // adapter 在 shim 之后就绪；shim 的 onServedChange 要用它，所以先声明后赋值
     let marvis: MarvisAdapter | undefined
 
+    /**
+     * 出站字符清洗开关的当前值。
+     *
+     * shim 每次请求读它、web 路由读它 —— 只在这一处定义，
+     * 免得两处各写一遍 `readField(...)` 将来漂移。
+     */
+    const sanitizeOn = (): boolean => readField(config.sanitizeControlChars) === true
+
     const started = shim = createMarvisShim({
       credentials,
       firstLine,
+      // 清洗默认关闭：这条规则来自别的实现，我们从未复现过，见 ShimOptions.sanitize
+      sanitize: sanitizeOn,
       observed,
       // 实测到新的模型名时重建 provider 的模型列表：
       // DSH 选择器里的名字跟着上游真实模型走，不再迷信静态表
@@ -251,6 +272,14 @@ export function apply(ctx: Context, config: ConfigShape = {}): void {
           ...(next.mode === undefined ? {} : { firstLineMode: next.mode }),
           ...(next.text === undefined ? {} : { firstLineText: next.text }),
         })
+      },
+      sanitize: sanitizeOn,
+      setSanitize: async (on: boolean): Promise<void> => {
+        const service = ctx.get('settings') as
+          | { update?: (ns: string, values: Record<string, unknown>) => Promise<void> }
+          | undefined
+        if (service?.update === undefined) throw new Error('settings 服务不可用')
+        await service.update(resolveEntryId(ctx), { sanitizeControlChars: on })
       },
     }
 

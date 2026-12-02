@@ -55,6 +55,8 @@ interface StatusResponse {
   deviceGuid: string
   models: ModelInfo[]
   firstLine: FirstLineConfig
+  /** 出站字符清洗开关（默认 false） */
+  sanitizeControlChars?: boolean
 }
 
 interface Wallet {
@@ -343,6 +345,23 @@ export function MarvisCard(): React.JSX.Element {
     [refreshStatus],
   )
 
+  const setSanitize = useCallback(
+    async (on: boolean) => {
+      setBusy(true)
+      try {
+        await fetch('/api/marvis/status/options', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sanitizeControlChars: on }),
+        })
+        await refreshStatus()
+      } finally {
+        setBusy(false)
+      }
+    },
+    [refreshStatus],
+  )
+
   const signedIn = status?.signedIn === true
   const models = status?.models ?? []
   const left = status?.expiresAt === undefined ? 0 : status.expiresAt - now
@@ -500,6 +519,34 @@ export function MarvisCard(): React.JSX.Element {
         </div>
         <div style={{ fontSize: 11, color: C.labelTertiary, marginTop: 4 }}>
           白名单会把你没改过的默认首句换成等价句；被上游拦下后按所选档位再重试一次。
+        </div>
+      </div>
+
+      {/* ── 出站字符清洗 ── */}
+      <div>
+        <div style={LABEL}>请求体字符清洗</div>
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            fontSize: 12,
+            color: C.labelSecondary,
+            cursor: busy ? 'default' : 'pointer',
+          }}
+        >
+          <input
+            type="checkbox"
+            checked={status?.sanitizeControlChars === true}
+            disabled={busy}
+            onChange={(e) => void setSanitize(e.target.checked)}
+          />
+          清理控制字符（实验性）
+        </label>
+        <div style={{ fontSize: 11, color: C.labelTertiary, marginTop: 4 }}>
+          剔除请求体里的控制字符、孤立代理对与 BOM。默认关闭：这条规则来自别的 Marvis
+          接入实现，我们没有独立复现过；正常请求里控制字符会被 JSON 转义，不会以裸字节出现。
+          只有确实遇到相关 403 时再打开。
         </div>
       </div>
 

@@ -119,6 +119,168 @@ test('withFirstLine 只换第一行', async () => {
   assert.equal(out[0].content, 'New first line.\nKeep this.')
 })
 
+test('出站字符清洗：控制字符 / 孤立代理对 / BOM 全部剔除', () => {
+  const { sanitizeText } = normalize
+
+  // 合法空白保留
+  assert.equal(sanitizeText('a\tb\nc\rd'), 'a\tb\nc\rd')
+  // C0 控制字符（含 NUL / BEL / ESC）剔除
+  assert.equal(sanitizeText('a\u0000b'), 'ab')
+  assert.equal(sanitizeText('a\u0007b'), 'ab')
+  assert.equal(sanitizeText('a\u001bb'), 'ab')
+  // DEL / C1 / BOM / 非字符码位
+  assert.equal(sanitizeText('a\u007fb'), 'ab')
+  assert.equal(sanitizeText('a\u009fb'), 'ab')
+  assert.equal(sanitizeText('\uFEFFa'), 'a')
+  assert.equal(sanitizeText('a\uFFFEb'), 'ab')
+  // 孤立代理对
+  assert.equal(sanitizeText('a\uD800b'), 'ab')
+  assert.equal(sanitizeText('a\uDC00b'), 'ab')
+  // 成对代理对（真实 emoji）必须保留
+  assert.equal(sanitizeText('a\uD83D\uDE00b'), 'a\uD83D\uDE00b')
+  // 中文与普通文本不受影响
+  assert.equal(sanitizeText('你好，世界'), '你好，世界')
+  // 空串原样返回
+  assert.equal(sanitizeText(''), '')
+})
+
+test('出站字符清洗只动文本字段，不碰标识与图片 base64', () => {
+  const base64 = 'iVBORw0KGgoAAAANSUhEUg'
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'a\u0000b' },
+        { type: 'image_url', image_url: { url: `data:image/png;base64,${base64}` } },
+        { type: 'tool-call', id: 'call_\u0000x', name: 'my\u0000tool', arguments: '{}' },
+      ],
+    },
+  ]
+  const out = normalize.sanitizeBody(messages)
+  assert.notEqual(out, messages, '有控制字符时应当返回新数组')
+  assert.equal(out[0].content[0].text, 'ab')
+  // 图片的 data URL 一个字节都不动
+  assert.equal(out[0].content[1].image_url.url, `data:image/png;base64,${base64}`)
+  // id / name 属于标识，不洗（洗了会让 tool_call_id 对不上）
+  assert.equal(out[0].content[2].id, 'call_\u0000x')
+  assert.equal(out[0].content[2].name, 'my\u0000tool')
+})
+
+test('出站字符清洗不得丢掉 __proto__ 这类键', () => {
+  // JSON.parse 产出的 __proto__ 是普通自有属性；用 out[key] = value 赋值会走
+  // setter 改掉原型、键消失（实测）。必须用 defineProperty 保留它。
+  const body = JSON.parse('{"__proto__": {"polluted": true}, "z": "a\\u0000b"}')
+  const out = normalize.sanitizeBody(body)
+  assert.deepEqual(Object.keys(out).sort(), ['__proto__', 'z'], '__proto__ 键必须保留')
+  assert.equal(out.z, 'ab', '同时正常字段要被清洗')
+  // 不能污染全局原型
+  assert.equal({}.polluted, undefined, '不得污染 Object.prototype')
+  // 输出的原型必须是干净的 Object.prototype
+  assert.equal(Object.getPrototypeOf(out), Object.prototype)
+})
+
+test('出站字符清洗：干净输入原样返回（幂等）', () => {
+  const body = { model: 'main-auto', messages: [{ role: 'user', content: [{ type: 'text', text: '正常内容' }] }] }
+  assert.equal(normalize.sanitizeBody(body), body, '没有脏字符时不该新建对象')
+  const cleaned = normalize.sanitizeBody({ messages: [{ role: 'user', content: [{ type: 'text', text: 'a\u0000b' }] }] })
+  assert.equal(normalize.sanitizeBody(cleaned), cleaned, '清洗后再洗一次不该再改')
+})
+
+test('出站字符清洗覆盖整个 body：tools 的 description 也要洗', () => {
+  const body = {
+    model: 'main-auto',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'my_tool',
+          description: 'bad\u0000desc',
+          parameters: { type: 'object', properties: { x: { type: 'string', description: 'p\u0001desc' } } },
+        },
+      },
+    ],
+  }
+  const out = normalize.sanitizeBody(body)
+  const fn = out.tools[0].function
+  assert.equal(fn.description, 'baddesc', '工具描述必须被清洗')
+  assert.equal(fn.parameters.properties.x.description, 'pdesc', 'schema 里的描述也必须被清洗')
+  // 工具名与 schema 关键字不动
+  assert.equal(fn.name, 'my_tool')
+  assert.equal(fn.parameters.properties.x.type, 'string')
+})
+
+test('出站字符清洗覆盖裸字符串数组', () => {
+  const body = { messages: [{ role: 'user', content: ['a\u0000b', 'c\u0001d'] }] }
+  const out = normalize.sanitizeBody(body)
+  assert.deepEqual(out.messages[0].content, ['ab', 'cd'], '数组里的裸字符串也要洗')
+})
+
+test('出站字符清洗不得拆散 schema 里的名字配对', () => {
+  // properties 的键名走对象键路径（不清洗），required 是数组元素（会被清洗）——
+  // 两边必须同时保护，否则 required 指向一个 properties 里不存在的名字
+  const dirty = `a\u0000b`
+  const body = {
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 't',
+          parameters: {
+            type: 'object',
+            properties: { [dirty]: { type: 'string' } },
+            required: [dirty],
+          },
+        },
+      },
+    ],
+  }
+  const out = normalize.sanitizeBody(body)
+  const params = out.tools[0].function.parameters
+  assert.deepEqual(
+    Object.keys(params.properties),
+    params.required,
+    'properties 的键名与 required 必须保持一致',
+  )
+})
+
+test('出站字符清洗不动 JSON Schema 元数据', () => {
+  const body = {
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 't',
+          parameters: {
+            type: 'object',
+            properties: {
+              a: { type: 'string', pattern: '^a\u0000b$', format: 'd\u0000ate' },
+              b: { enum: ['x\u0000y'], default: 'd\u0000e' },
+            },
+          },
+        },
+      },
+    ],
+  }
+  assert.equal(normalize.sanitizeBody(body), body, 'schema 元数据一个字节都不该动')
+})
+
+test('stripBom 剥掉最外层 BOM，没有则原样返回', () => {
+  assert.equal(normalize.stripBom('\uFEFF{"a":1}'), '{"a":1}')
+  assert.equal(normalize.stripBom('{"a":1}'), '{"a":1}')
+  assert.equal(normalize.stripBom(''), '')
+  // BOM 只在最外层剥，正文里的 BOM 交给 sanitizeText
+  assert.equal(normalize.stripBom('a\uFEFFb'), 'a\uFEFFb')
+})
+
+test('BOM 不会让 body 掉进「不是 JSON」分支', () => {
+  // 这正是修之前的 bug：JSON.parse 不接受 BOM，整段 body 被原样转发
+  const raw = '\uFEFF{"model":"main-auto","messages":[]}'
+  assert.throws(() => JSON.parse(raw), '前提：JSON.parse 本身不接受 BOM')
+  const parsed = JSON.parse(normalize.stripBom(raw))
+  assert.equal(parsed.model, 'main-auto')
+})
+
 test('签名是 md5(query+timestamp+accessKey+nonce)', async () => {
   const sig = protocol.ualSignature('{}', '1700000000000', '1234')
   assert.match(sig, /^[0-9a-f]{32}$/)

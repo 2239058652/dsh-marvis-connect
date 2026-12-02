@@ -27,7 +27,9 @@ import {
   normalizeMessages,
   normalizeTools,
   rewriteAgentIdentity,
+  sanitizeBody,
   scrambleIdentity,
+  stripBom,
   withFirstLine,
 } from './normalize.ts'
 import { canonicalModelId, isUnavailableModel } from './models.ts'
@@ -48,6 +50,15 @@ export interface ShimOptions {
   credentials: () => Promise<Credentials | undefined>
   /** 首行改写配置 */
   firstLine: () => { mode: FirstLineMode; text: string }
+  /**
+   * 是否清理请求体里的控制字符。
+   *
+   * ⚠ 默认 **false**：这条规则来自另一份 Marvis 接入实现的记录，我们自己从未
+   *   复现过「正文含控制字符 → 上游 403」。而且正常路径上根本不会出现裸控制
+   *   字符 —— wire 上的 body 是 `JSON.stringify` 生成的，控制字符一定被转义成
+   *   `\u0000` 这种形式。留着这个开关只是为真有需要时能打开，不开不影响功能。
+   */
+  sanitize?: () => boolean
   /** 实测结果缓存 —— 记下每个槽位实际跑什么模型 */
   observed?: ObservedStore
   /** 实测到新模型名时的回调（用于刷新 provider 的模型列表） */
@@ -148,19 +159,25 @@ interface PrepareResult {
 /**
  * 归一化请求体。
  *
+ * @param sanitize 是否清理控制字符（默认关；见 `ShimOptions.sanitize`）
  * @throws InvalidImageError 图片无法处理时（调用方返回 400）
  */
 async function prepareBody(
   raw: string,
   firstLine: { mode: FirstLineMode; text: string },
   signal: AbortSignal,
+  sanitize = false,
 ): Promise<PrepareResult> {
+  // ⚠ BOM 必须在这里剥掉：`JSON.parse` 不接受它，会整段掉进下面的「不是 JSON」
+  //   兜底分支，那样图片归一 / tools 补 type 全都不会执行，BOM 原样发给上游。
+  const text0 = stripBom(raw)
+
   let json: Record<string, unknown>
   try {
-    json = JSON.parse(raw) as Record<string, unknown>
+    json = JSON.parse(text0) as Record<string, unknown>
   } catch {
-    // 不是 JSON 就原样转发；槽位未知（记不了实测结果）
-    return { body: raw, unavailableModel: null, slot: '', model: '' }
+    // 不是 JSON 就原样转发（已剥 BOM）；槽位未知（记不了实测结果）
+    return { body: text0, unavailableModel: null, slot: '', model: '' }
   }
 
   let changed = false
@@ -173,7 +190,7 @@ async function prepareBody(
   }
   const modelId = json.model === undefined || json.model === null ? '' : String(json.model)
   if (modelId !== '' && isUnavailableModel(modelId)) {
-    return { body: raw, unavailableModel: modelId, slot: modelId, model: modelId }
+    return { body: text0, unavailableModel: modelId, slot: modelId, model: modelId }
   }
 
   // 2. tools：补 type:"object"
@@ -188,6 +205,15 @@ async function prepareBody(
   if (messages0 !== json.messages) {
     json.messages = messages0
     changed = true
+  }
+
+  // 3.5 出站字符清洗 —— 默认关闭（见 ShimOptions.sanitize）
+  if (sanitize) {
+    const cleaned = sanitizeBody(json)
+    if (cleaned !== json) {
+      json = cleaned as Record<string, unknown>
+      changed = true
+    }
   }
 
   // 4. 首行身份句（白名单路径）
@@ -212,7 +238,8 @@ async function prepareBody(
   }
 
   return {
-    body: changed ? JSON.stringify(json) : raw,
+    // 剥过 BOM 就必须重新序列化：text0 !== raw 时用原 raw 会把 BOM 又发回去
+    body: changed ? JSON.stringify(json) : text0,
     unavailableModel: null,
     slot: canonicalModelId(json.model),
     model: modelId,
@@ -222,7 +249,7 @@ async function prepareBody(
 // ────────────────────────── shim ──────────────────────────
 
 export function createMarvisShim(options: ShimOptions): MarvisShim {
-  const { credentials, firstLine, observed, onServedChange, logger } = options
+  const { credentials, firstLine, sanitize, observed, onServedChange, logger } = options
   const token = randomBytes(32).toString('hex')
   let server: Server | undefined
   let port = 0
@@ -287,7 +314,14 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
 
     let prepared: PrepareResult
     try {
-      prepared = await prepareBody(rawBody, cfg, signal)
+      // 配置读不出来时按「关闭」处理：清洗是可选的防御，没理由让它把请求打成 500
+      let shouldSanitize = false
+      try {
+        shouldSanitize = sanitize?.() === true
+      } catch (err) {
+        logger?.warn('dsh-marvis-connect: 读取 sanitize 配置失败，本次按关闭处理', err)
+      }
+      prepared = await prepareBody(rawBody, cfg, signal, shouldSanitize)
     } catch (err) {
       if (signal.aborted) return
       if (err instanceof InvalidImageError) {
@@ -426,7 +460,10 @@ export function createMarvisShim(options: ShimOptions): MarvisShim {
     // 403 + 非法请求 = 内容过滤。先按配置做一次「加引导词」重试。
     if (upstream.status === 403 && CONTENT_FILTER.test(text)) {
       if (cfg.mode !== 'off') {
-        const retried = await retryScrambled(rawBody, callUpstream, cfg)
+        // ⚠ 必须传 prepared.body 而不是 rawBody：rawBody 没经过图片归一 /
+        //   tools 补 type / 字符清洗 / 首行改写，重试那一次会全部丢掉，
+        //   等于用一个更差的请求再试一遍（这个错在 5b231be 之前就有）
+        const retried = await retryScrambled(prepared.body, callUpstream, cfg)
         if (retried !== null) {
           await pipeThrough(retried, res, slot, signal)
           return

@@ -271,6 +271,131 @@ export async function normalizeMessages(messages: unknown, signal?: AbortSignal)
   return changed ? out : messages
 }
 
+// ────────────────────────────── 出站字符清洗 ──────────────────────────────
+
+/**
+ * 去掉会让上游整轮拒绝的字符。
+ *
+ * ⚠ 来源：另一份 Marvis 接入实现（`dsh-connect-marvis` 0.1.3）的实测记录 ——
+ *   网关对正文里的控制字符是**整轮拒绝**而不是忽略：
+ *
+ *     · NUL(U+0000) / U+0001 / BEL / ESC / DEL / U+FFFE / 孤立代理对 → 403 `4100404`
+ *     · body 最开头的 BOM                                          → 400 `4100400`
+ *
+ *   这些字符在真实会话里并不罕见：工具输出二进制、读到的文件带 BOM、
+ *   日志里有 ANSI 转义、某些库返回孤立代理对。丢一个字符比整轮失败好，
+ *   所以这里静默剔除，只保留 `\t` `\n` `\r` 三个合法空白。
+ *
+ * ⚠ BOM 在 body **最外层**时要单独处理：`JSON.parse` 本身不接受 BOM，
+ *   会把整段 body 推进「不是 JSON → 原样转发」的兜底分支。见 `stripBom()`。
+ */
+export function sanitizeText(text: string): string {
+  if (text === '') return text
+  return text
+    // 孤立代理对（JSON 里会被转义成 \udXXX，网关不认）
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
+    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '')
+    // 除 \t\n\r 外的所有 C0/C1 控制字符，以及 DEL、BOM、非字符码位
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\uFEFF\uFFFE\uFFFF]/g, '')
+}
+
+/** 剥掉字符串最开头的 BOM（`JSON.parse` 遇到它会直接抛错） */
+export function stripBom(raw: string): string {
+  return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw
+}
+
+/**
+ * 整棵跳过清洗的键。
+ *
+ * 用**黑名单**而不是白名单：漏洗一个未知的文本字段就会让整轮 403，
+ * 而误洗一个标识字段会让请求对不上 —— 后者的失败更隐蔽，所以只在
+ * 明确知道「这个值必须逐字节保持」时才跳过。
+ */
+const SKIP_KEYS = new Set([
+  // 标识：动一个字符就可能与工具结果 / 上游的工具定义对不上
+  'id',
+  'tool_call_id',
+  'callId',
+  'call_id',
+  'name',
+  'model',
+  'type',
+  'role',
+  // 图片 data URI：几 MB base64，既不含控制字符也不值得扫
+  'url',
+  // JSON Schema 元数据：改了会让 schema 与实际参数对不上
+  'pattern',
+  'format',
+  'enum',
+  'const',
+  '$ref',
+  '$id',
+  'default',
+  'examples',
+  // ⚠ 这两个是**属性名清单**：`properties` 的键名走的是对象键路径（不清洗），
+  //   如果只把这些数组元素洗了，`properties` 与 `required` 就会指向不同的名字。
+  //   两边必须同时不动，宁可原样发给上游。
+  'required',
+  'dependentRequired',
+])
+
+/**
+ * 递归清洗一个 JSON 值里的字符串。
+ *
+ * 数组元素没有键名可查，一律当文本清洗 —— 这样 `content: ["文本", …]`
+ * 这种裸字符串数组也能覆盖到。
+ *
+ * ⚠ 用 `Object.defineProperty` 而不是 `out[key] = value` 赋值：
+ *   `JSON.parse` 产出的 `__proto__` 是**普通自有属性**，但普通赋值走的是
+ *   setter，会去改对象原型 —— 结果是 `__proto__` 这个键凭空消失（实测），
+ *   且写出一个原型被换掉的畸形对象。用 defineProperty 才保得住它。
+ */
+function sanitizeValue(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const next = sanitizeText(value)
+    return next === value ? value : next
+  }
+  if (Array.isArray(value)) {
+    let changed = false
+    const out = value.map((item) => {
+      const next = sanitizeValue(item)
+      if (next !== item) changed = true
+      return next
+    })
+    return changed ? out : value
+  }
+  if (!value || typeof value !== 'object') return value
+
+  let changed = false
+  const out: Json = {}
+  const assign = (key: string, next: unknown): void => {
+    Object.defineProperty(out, key, { value: next, enumerable: true, writable: true, configurable: true })
+  }
+  for (const [key, raw] of Object.entries(value as Json)) {
+    // 标识 / schema 元数据 / data URI：整棵子树原样保留
+    if (SKIP_KEYS.has(key)) {
+      assign(key, raw)
+      continue
+    }
+    const next = sanitizeValue(raw)
+    assign(key, next)
+    if (next !== raw) changed = true
+  }
+  return changed ? out : value
+}
+
+/**
+ * 清洗**整个请求体**里的文本。
+ *
+ * ⚠ 为什么是整个 body 而不是只有 `messages`：工具的 `description`、
+ *   `parameters` 里的默认值等同样会被上游看到，只在 messages 上做等于漏一半。
+ *
+ * 没有需要清洗的字符时返回原对象，方便调用方判断要不要重写 body。
+ */
+export function sanitizeBody(body: unknown): unknown {
+  return sanitizeValue(body)
+}
+
 // ────────────────────────────── 首行身份句 ──────────────────────────────
 
 /**

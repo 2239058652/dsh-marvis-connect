@@ -102,6 +102,14 @@ export interface MarvisWebOptions {
     setBlocked: (ids: string[]) => Promise<void>
     firstLine: () => { mode: 'off' | 'blocked' | 'always'; text: string }
     setFirstLine: (next: { mode?: 'off' | 'blocked' | 'always'; text?: string }) => Promise<void>
+    /**
+     * 出站字符清洗开关。
+     *
+     * 这个开关只在**确实遇到**「正文含控制字符 → 上游 403」时才值得打开；
+     * 默认关，且规则来自别的实现、我们没有独立复现过。见 `ShimOptions.sanitize`。
+     */
+    sanitize: () => boolean
+    setSanitize: (on: boolean) => Promise<void>
   }
   logger?: { info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void }
 }
@@ -140,6 +148,7 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
             disabled: settings.blockedIds().includes(slot.declared),
           })),
           firstLine: settings.firstLine(),
+          sanitizeControlChars: settings.sanitize(),
         })
       },
     })
@@ -369,7 +378,12 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
           return
         }
         const parsed = await readJsonBody(req).catch(() => undefined)
-        const body = (parsed ?? {}) as { mode?: string; text?: string; disabledModels?: unknown }
+        const body = (parsed ?? {}) as {
+          mode?: string
+          text?: string
+          disabledModels?: unknown
+          sanitizeControlChars?: unknown
+        }
         const mode = body.mode
         if (mode !== undefined && mode !== 'off' && mode !== 'blocked' && mode !== 'always') {
           sendJson(res, 400, { ok: false, error: 'mode 必须是 off / blocked / always' })
@@ -377,6 +391,10 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
         }
         if (body.disabledModels !== undefined && !Array.isArray(body.disabledModels)) {
           sendJson(res, 400, { ok: false, error: 'disabledModels 必须是字符串数组' })
+          return
+        }
+        if (body.sanitizeControlChars !== undefined && typeof body.sanitizeControlChars !== 'boolean') {
+          sendJson(res, 400, { ok: false, error: 'sanitizeControlChars 必须是布尔值' })
           return
         }
         try {
@@ -391,10 +409,14 @@ export function registerMarvisRoutes(ctx: Context, options: MarvisWebOptions): v
               ...(body.text === undefined ? {} : { text: String(body.text) }),
             })
           }
+          if (typeof body.sanitizeControlChars === 'boolean') {
+            await settings.setSanitize(body.sanitizeControlChars)
+          }
           sendJson(res, 200, {
             ok: true,
             firstLine: settings.firstLine(),
             disabledModels: settings.blockedIds(),
+            sanitizeControlChars: settings.sanitize(),
           })
         } catch (err) {
           sendJson(res, 500, { ok: false, error: String((err as Error)?.message ?? err) })
