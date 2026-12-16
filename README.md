@@ -195,6 +195,7 @@ node test/probe-served-model.mjs                            # 逐槽位探测真
   续期会成对轮换 token。
 - **`/v1/chat/completions` 不需要 UAL 签名**：那是 `/v3/*` 业务接口的事。
   把签名头加到模型网关上会从 `403 风控` 变成 `401 登录态过期`。
+- **发图要带全图片预算字段**：profile 是手工构造的，不走宿主 `resolveProfiles()`；DSH 0.2.3 起读的 `maxImageBytes` 与 `requestImageBudgetCount` 都写在 `src/adapter.ts` 的 `profileFields` 里（除数取 4，单图上限仍是 1 MiB）。漏掉 `requestImageBudgetCount` 会让单图上限算成 `NaN`，带图请求报 `Image request maxImageBytes must be a positive integer.`（`INVALID_ATTACHMENT_REF`）。
 
 ## 许可
 
