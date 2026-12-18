@@ -120,9 +120,9 @@ function buttonStyle(primary: boolean): React.CSSProperties {
     fontSize: 13,
     borderRadius: C.radiusSm,
     cursor: 'pointer',
-    border: `1px solid ${primary ? C.brand : C.borderL2}`,
-    background: primary ? C.brand : C.bgLayer1,
-    color: primary ? '#ffffff' : C.labelPrimary,
+    border: `1px solid ${primary ? 'var(--dsw-alias-button-primary-fill, #2563eb)' : C.borderL2}`,
+    background: primary ? 'var(--dsw-alias-button-primary-fill, #2563eb)' : C.bgLayer1,
+    color: primary ? 'var(--dsw-alias-label-primary-foreground, #ffffff)' : C.labelPrimary,
   }
 }
 
