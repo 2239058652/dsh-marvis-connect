@@ -3,7 +3,7 @@
   "displayName": "DSH Marvis Connect",
   "description": "把腾讯 Marvis（应用宝 AI 助手）的模型接进 DeepSeek Harness —— QQ / 微信 登录，无需 API key，无需安装 Marvis 客户端",
   "version": "0.1.0",
-  "packageManager": "pnpm@11.18.0",
+  "packageManager": "pnpm@12.29.0",
   "author": "2239058652",
   "keywords": [
     "dsh-plugin",
